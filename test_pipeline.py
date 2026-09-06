@@ -12,8 +12,9 @@ import drive_sync as drive_sync_module
 import pipeline as pipeline_module
 from downloader import sanitize_filename
 from pipeline import PodcastPipeline
-from transcriber import ProsodyTranscriber, adjust_chunk_timestamps
+from transcriber import ProsodyTranscriber, adjust_chunk_timestamps, create_genai_clients, get_gemini_api_keys
 from trimmer import PreachingTrimmer, format_seconds_to_timestamp, parse_timestamp_to_seconds
+
 from validator import PodcastValidator, detect_repetition_loops
 
 
@@ -216,7 +217,14 @@ def test_manifest_save_preserves_other_process_updates(tmp_path, monkeypatch):
     assert persisted == {"g": {"status": "SUCCESS"}, "h": {"status": "SUCCESS"}}
 
 
-def test_transcriber_does_not_carry_client_advance_state(tmp_path):
+def test_transcriber_model_retry_on_404_or_transient_error(tmp_path):
+    class FakeFiles:
+        def upload(self, file):
+            return SimpleNamespace(name="files/123", state=SimpleNamespace(name="ACTIVE"))
+
+        def delete(self, name):
+            pass
+
     class FakeModels:
         def __init__(self, responses):
             self.responses = iter(responses)
@@ -227,14 +235,13 @@ def test_transcriber_does_not_carry_client_advance_state(tmp_path):
                 raise response
             return response
 
-    blocked = SimpleNamespace(vertexai=True, models=FakeModels([RuntimeError("403 PERMISSION_DENIED")]))
-    working = SimpleNamespace(
-        vertexai=True,
-        models=FakeModels([SimpleNamespace(text=""), SimpleNamespace(text="ok")]),
+    client = SimpleNamespace(
+        files=FakeFiles(),
+        models=FakeModels([RuntimeError("404 NOT_FOUND"), SimpleNamespace(text="ok")]),
     )
     transcriber = ProsodyTranscriber.__new__(ProsodyTranscriber)
-    transcriber.clients = [blocked, working]
-    transcriber.preferred_model = "first"
+    transcriber.clients = [client]
+    transcriber.preferred_model = "model-a"
     transcriber.last_model_used = None
     transcriber._extract_response_text = lambda response: response.text
     audio_path = tmp_path / "chunk.mp3"
@@ -243,6 +250,66 @@ def test_transcriber_does_not_carry_client_advance_state(tmp_path):
     assert transcriber._transcribe_single_file(audio_path, "prompt", max_model_retries=1) == "ok"
 
 
+def test_create_genai_clients_prefers_repo_dotenv_over_inherited_env(monkeypatch, tmp_path):
+    import transcriber as transcriber_mod
+
+    fake_env = tmp_path / ".env"
+    fake_env.write_text("GEMINI_API_KEY=repo-dotenv-free-key\n", encoding="utf-8")
+    monkeypatch.setattr(transcriber_mod, "__file__", str(tmp_path / "transcriber.py"))
+    monkeypatch.setenv("GEMINI_API_KEY", "inherited-paid-key")
+
+    key = transcriber_mod.get_gemini_api_key()
+    assert key == "repo-dotenv-free-key"
+
+
+def test_create_genai_clients_fails_closed_on_blank_repo_dotenv(monkeypatch, tmp_path):
+    import transcriber as transcriber_mod
+
+    fake_env = tmp_path / ".env"
+    fake_env.write_text("GEMINI_API_KEY=\n", encoding="utf-8")
+    monkeypatch.setattr(transcriber_mod, "__file__", str(tmp_path / "transcriber.py"))
+    monkeypatch.setenv("GEMINI_API_KEY", "inherited-paid-key")
+
+    key = transcriber_mod.get_gemini_api_key()
+    assert key == ""
+    with pytest.raises(ValueError, match="No valid GEMINI_API_KEY"):
+        transcriber_mod.create_genai_clients()
+
+
+
+def test_create_genai_clients_single_gemini_key_only(monkeypatch, tmp_path):
+    import transcriber as transcriber_mod
+    # Point to empty dir without .env to test env fallback
+    monkeypatch.setattr(transcriber_mod, "__file__", str(tmp_path / "transcriber.py"))
+    monkeypatch.setenv("GEMINI_API_KEY", "studio-key-123")
+    monkeypatch.setenv("GEMINI_API_KEY_2", "paid-key-2")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/path/to/creds.json")
+
+    assert get_gemini_api_keys() == ["studio-key-123"]
+
+    clients = create_genai_clients()
+    assert len(clients) == 1
+    # Vertex mode should not be enabled
+    assert getattr(clients[0], "vertexai", False) is False
+
+
+def test_create_genai_clients_preferred_key_override(monkeypatch, tmp_path):
+    import transcriber as transcriber_mod
+    fake_env = tmp_path / ".env"
+    fake_env.write_text("GEMINI_API_KEY=repo-dotenv-free-key\n", encoding="utf-8")
+    monkeypatch.setattr(transcriber_mod, "__file__", str(tmp_path / "transcriber.py"))
+
+    clients = create_genai_clients(preferred_key="override-key-456")
+    assert len(clients) == 1
+    assert transcriber_mod.get_gemini_api_key(preferred_key="override-key-456") == "override-key-456"
+
+
+def test_create_genai_clients_raises_when_no_key(monkeypatch, tmp_path):
+    import transcriber as transcriber_mod
+    monkeypatch.setattr(transcriber_mod, "__file__", str(tmp_path / "transcriber.py"))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="No valid GEMINI_API_KEY"):
+        create_genai_clients()
 def test_trimmer_marks_full_service_fallback_and_stops_retrying():
     class FakeModels:
         calls = 0
@@ -263,6 +330,7 @@ def test_trimmer_marks_full_service_fallback_and_stops_retrying():
     trimmer = PreachingTrimmer.__new__(PreachingTrimmer)
     trimmer.clients = [SimpleNamespace(models=models), SimpleNamespace(models=models)]
 
+    trimmer.preferred_model = "gemini-3.1-flash-lite"
     boundary = trimmer.detect_boundaries_from_transcript("### Speaker [00:00:00]\nText", 3600)
     assert boundary.is_fallback is True
     assert models.calls == 1
@@ -359,6 +427,7 @@ def test_boundary_content_error_triggers_fallback():
     models = AlwaysFullServiceModels()
     trimmer.clients = [SimpleNamespace(models=models)]
 
+    trimmer.preferred_model = "gemini-3.1-flash-lite"
     boundary = trimmer.detect_boundaries_from_transcript(
         "### Speaker [00:00:00]\nLong sermon text...",
         total_duration_sec=5400,

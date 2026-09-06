@@ -16,6 +16,8 @@ from typing import Optional
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from transcriber import DEFAULT_MODELS, create_genai_clients
+
 import static_ffmpeg
 
 # Initialize static ffmpeg
@@ -113,10 +115,10 @@ def clean_text_for_boundary_detection(text: str) -> str:
 class PreachingTrimmer:
     """Detects preaching boundaries and extracts sermon-only audio files."""
 
-    def __init__(self, api_key: Optional[str] = None):
-        from transcriber import create_genai_clients
-
+    def __init__(self, api_key: Optional[str] = None, preferred_model: Optional[str] = None):
         self.clients = create_genai_clients(preferred_key=api_key)
+        self.preferred_model = preferred_model or os.getenv("GEMINI_MODEL", DEFAULT_MODELS[0])
+
     def detect_boundaries_from_transcript(
         self,
         transcript_text: str,
@@ -160,8 +162,15 @@ Return strict JSON:
 }}"""
 
         content_rejected = False
+        models_to_try = []
+        if self.preferred_model:
+            models_to_try.append(self.preferred_model)
+        for m in DEFAULT_MODELS:
+            if m not in models_to_try:
+                models_to_try.append(m)
+
         for client in self.clients:
-            for model_name in ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"]:
+            for model_name in models_to_try:
                 try:
                     resp = client.models.generate_content(
                         model=model_name,

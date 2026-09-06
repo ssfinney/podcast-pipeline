@@ -55,6 +55,8 @@ ProcessedMD/*.tmp*
 feed_cache.json
 .tmp_chunks_*
 prosody_audit.json
+NotebookLMBundles/
+NotebookLMBackups/
 
 # macOS / OS artifacts
 .DS_Store

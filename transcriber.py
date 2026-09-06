@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
+
 from google import genai
 from google.genai import errors, types
 import static_ffmpeg
@@ -28,16 +29,18 @@ static_ffmpeg.add_paths()
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-# Model preference order for Vertex AI and Developer API
+# Model preference order for Google AI Studio API (verified free-tier models first)
 DEFAULT_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.7-flash",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-2.5-flash",
     "gemini-2.5-pro",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
 ]
+
+
 
 PROSODY_TRANSCRIPTION_PROMPT = """Transcribe the audio verbatim while capturing full vocal prosody, emotion, and cadence:
 * **Vocal Stress:** Wrap strongly emphasized or punchy words in **bold**.
@@ -54,58 +57,46 @@ PROSODY_CHUNK_PROMPT = """Transcribe this audio segment verbatim while capturing
 # Global lock to serialize audio upload bursts and prevent upstream bandwidth congestion
 _UPLOAD_LOCK = threading.Lock()
 
+def get_gemini_api_key(preferred_key: Optional[str] = None) -> str:
+    """
+    Resolve the single GEMINI_API_KEY with strict priority:
+    1. Explicit caller preferred_key
+    2. Repository .env file GEMINI_API_KEY (via dotenv_values). If .env exists, its key is authoritative (blank = fail-closed, no inherited fallback).
+    3. Environment variable fallback (os.getenv) only when .env file is absent.
+    """
+    if preferred_key and preferred_key.strip():
+        return preferred_key.strip()
+
+    env_path = Path(__file__).resolve().parent / ".env"
+    if env_path.is_file():
+        file_vals = dotenv_values(env_path)
+        # Authoritative: if .env is present, return file value directly (blank fails closed)
+        return (file_vals.get("GEMINI_API_KEY") or "").strip()
+
+    return os.getenv("GEMINI_API_KEY", "").strip()
 
 def get_gemini_api_keys() -> List[str]:
-    """Retrieve all available Gemini API keys in priority order."""
-    keys: List[str] = []
-    for var in ["GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEYS"]:
-        raw = os.getenv(var, "")
-        if raw:
-            for k in raw.split(","):
-                k = k.strip()
-                if k and k not in keys:
-                    keys.append(k)
-    return keys
+    """Retrieve the single GEMINI_API_KEY as a list."""
+    key = get_gemini_api_key()
+    return [key] if key else []
 
 
 def create_genai_clients(preferred_key: Optional[str] = None) -> List[genai.Client]:
-    """Create a list of genai.Client instances supporting both Vertex AI and API keys."""
-    clients: List[genai.Client] = []
+    """Create a genai.Client instance strictly using the resolved Google AI Studio GEMINI_API_KEY."""
+    key = get_gemini_api_key(preferred_key)
+    if not key:
+        raise ValueError("No valid GEMINI_API_KEY found in repository .env, arguments, or environment.")
 
-    # 1. Check Vertex AI service account / project mode (consumes Google Developer Program credits)
-    cred_file = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-    project = os.getenv("VERTEX_PROJECT") or os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCLOUD_PROJECT") or "omp-gemini-507412"
-    location = os.getenv("VERTEX_LOCATION", "us-central1")
-
-    if cred_file:
-        expanded_cred = os.path.expanduser(cred_file)
-        if Path(expanded_cred).exists():
-            os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = expanded_cred
-            try:
-                logger.info(f"Initializing Vertex AI client (project: {project}, location: {location})")
-                v_client = genai.Client(
-                    vertexai=True,
-                    project=project,
-                    location=location,
-                    http_options=types.HttpOptions(timeout=180_000),  # 180 seconds in milliseconds
-                )
-                clients.append(v_client)
-            except Exception as e:
-                logger.warning(f"Could not initialize Vertex AI client: {e}")
-
-    # 2. Add API key clients
-    keys = [preferred_key] if preferred_key else get_gemini_api_keys()
-    for k in keys:
-        try:
-            clients.append(genai.Client(api_key=k, http_options=types.HttpOptions(timeout=180_000)))  # 180 seconds
-        except Exception as e:
-            logger.warning(f"Could not initialize API key client: {e}")
-
-    if not clients:
-        raise ValueError("No valid Gemini API keys or Vertex credentials found in environment.")
-    return clients
-
-
+    try:
+        client = genai.Client(
+            api_key=key,
+            vertexai=False,
+            http_options=types.HttpOptions(timeout=180_000),  # 180 seconds
+        )
+        return [client]
+    except Exception as e:
+        logger.warning(f"Could not initialize AI Studio API key client: {e}")
+        raise
 def format_timestamp(seconds: float) -> str:
     """Format seconds into HH:MM:SS."""
     h = int(seconds // 3600)
@@ -162,7 +153,7 @@ class ProsodyTranscriber:
 
     def __init__(self, api_key: Optional[str] = None, preferred_model: Optional[str] = None):
         self.clients = create_genai_clients(preferred_key=api_key)
-        self.preferred_model = preferred_model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        self.preferred_model = preferred_model or os.getenv("GEMINI_MODEL", DEFAULT_MODELS[0])
         self.last_model_used: Optional[str] = None
 
     @property
@@ -192,7 +183,7 @@ class ProsodyTranscriber:
         max_model_retries: int = 5,
     ) -> str:
         """
-        Generate prosody transcription for an audio file/chunk with fast Vertex AI inline bytes, key rotation, and parallel inference.
+        Generate prosody transcription for an audio file/chunk via Google AI Studio Gemini Files API and resilient retry.
         """
         models_to_try = []
         pref = preferred_model or self.preferred_model
