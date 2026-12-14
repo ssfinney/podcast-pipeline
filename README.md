@@ -86,6 +86,12 @@ GEMINI_MODEL=gemini-3.1-flash-lite
 GOOGLE_DRIVE_FOLDER_ID=your_drive_folder_id
 ```
 
+Transcription and sermon trimming use only this repository's `.env`
+`GEMINI_API_KEY` through Google AI Studio. Vertex credentials and additional
+API keys are not used. An explicitly supplied API key takes precedence;
+an empty key in `.env` fails closed. No local inference backend is supported.
+AI Studio free-tier rate limits still apply.
+
 ---
 
 ## 🛠️ Usage
@@ -138,6 +144,28 @@ Open **[http://localhost:8420](http://localhost:8420)** in your browser for real
 3. Select **Add Source** $\to$ **Google Drive**.
 4. Select the synced **`Christ Chapel Podcasts/Transcripts`** folder.
 5. NotebookLM will index the transcripts with vocal prosody tags for theological Q&A, study guides, and multi-source synthesis.
+
+### Lossless source consolidation
+
+To reduce NotebookLM source usage without summarizing or changing the individual
+Drive transcripts:
+
+```bash
+uv run python notebooklm_sync.py --consolidate         # Preview only
+uv run python notebooklm_sync.py --consolidate --apply # Upload bundles and replace covered sources
+```
+
+Run consolidation with backfill/audit writers stopped. Bundles retain the full
+episode text with episode/date delimiters. `ProcessedMD/` and Drive's
+`Transcripts/` remain separate, untouched originals.
+`NotebookLMBundles/` holds bundles and a notebook-scoped recovery journal;
+`NotebookLMBackups/` holds originals and indexed remote text before removal.
+Keep both directories for recovery. At the 300-source cap, one backed-up source
+slot is released first; further originals are removed only after the
+replacement bundle reports ready. Failed uploads/readiness checks retain the
+remaining originals. Rerunning the command resumes using content-versioned
+bundle titles. Reprocessed episodes update their existing bundle rather than
+recreating individual sources.
 
 ---
 
