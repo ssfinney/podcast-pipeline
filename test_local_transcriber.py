@@ -114,3 +114,7 @@ def test_checkpoint_loader_ignores_truncated_tail(tmp_path):
     ck = tmp_path / "c.jsonl"
     ck.write_text(json.dumps({"start": 0, "end": 1, "text": "a", "words": []}) + "\n{\"start\": 1, \"en")
     assert len(lt._load_checkpoint(ck)) == 1
+    # The partial tail is removed, so a resumed append is readable on the next load.
+    with open(ck, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"start": 1, "end": 2, "text": "b", "words": []}) + "\n")
+    assert [r["text"] for r in lt._load_checkpoint(ck)] == ["a", "b"]

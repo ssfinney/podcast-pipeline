@@ -114,7 +114,9 @@ class LocalTranscriptStats:
 def decode_audio(path: Path, sample_rate: int = SAMPLE_RATE):
     """Decode any ffmpeg-readable file to mono float32 at `sample_rate`."""
     import numpy as np
+    import static_ffmpeg
 
+    static_ffmpeg.add_paths()  # bundled binaries; the standalone CLI imports nothing else that does this
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found")
@@ -161,13 +163,24 @@ def measure_pitch(audio, sample_rate: int = SAMPLE_RATE, hop_s: float = 0.01) ->
 
 
 def _load_checkpoint(path: Path) -> List[dict]:
+    """Load valid checkpoint records; truncate any partial tail so later appends stay readable."""
     segments = []
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                segments.append(json.loads(line))
-            except json.JSONDecodeError:
-                break  # truncated final line from an interrupted write
+    if not path.exists():
+        return segments
+    valid_bytes = 0
+    raw = path.read_bytes()
+    for line in raw.splitlines(keepends=True):
+        if not line.endswith(b"\n"):
+            break  # interrupted write: no newline yet
+        try:
+            segments.append(json.loads(line))
+        except json.JSONDecodeError:
+            break
+        valid_bytes += len(line)
+    if valid_bytes < len(raw):
+        logger.warning("Truncating %d bytes of partial checkpoint data in %s", len(raw) - valid_bytes, path.name)
+        with open(path, "r+b") as fh:
+            fh.truncate(valid_bytes)
     return segments
 
 
