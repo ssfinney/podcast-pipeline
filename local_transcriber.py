@@ -191,33 +191,44 @@ def run_asr(
     cpu_threads: int = 0,
     beam_size: int = 1,
     hotwords: Optional[str] = DEFAULT_HOTWORDS,
+    device: str = "cpu",
+    compute_type: str = "int8",
+    batch_size: int = 0,
 ) -> List[Word]:
-    """Transcribe with word timestamps, appending each segment to a JSONL checkpoint."""
-    from faster_whisper import WhisperModel
+    """Transcribe with word timestamps, appending each segment to a JSONL checkpoint.
+
+    ``batch_size > 0`` uses faster-whisper's batched pipeline (for GPUs). The checkpoint
+    format is identical either way, so a checkpoint produced on a cloud GPU is picked up
+    here as complete and ASR is skipped.
+    """
+    from faster_whisper import BatchedInferencePipeline, WhisperModel
 
     done = _load_checkpoint(checkpoint_path)
     resume_at = done[-1]["end"] if done else 0.0
     total_s = len(audio) / SAMPLE_RATE
-    if done and total_s - resume_at < 1.0:
+    if done and checkpoint_is_complete(done, total_s):
         logger.info("ASR checkpoint complete (%d segments).", len(done))
     else:
         if done:
             logger.info("Resuming ASR at %.0fs of %.0fs from checkpoint.", resume_at, total_s)
         model = WhisperModel(
-            model_name, device="cpu", compute_type="int8",
+            model_name, device=device, compute_type=compute_type,
             cpu_threads=cpu_threads or (os.cpu_count() or 4),
         )
         offset = resume_at
-        segments, _info = model.transcribe(
-            audio[int(offset * SAMPLE_RATE):],
+        common = dict(
             language="en",
             beam_size=beam_size,
             vad_filter=True,
             word_timestamps=True,
             condition_on_previous_text=False,  # stops one bad segment from seeding a loop
-            hallucination_silence_threshold=2.0,
             hotwords=hotwords or None,
         )
+        clip = audio[int(offset * SAMPLE_RATE):]
+        if batch_size > 0:
+            segments, _info = BatchedInferencePipeline(model).transcribe(clip, batch_size=batch_size, **common)
+        else:
+            segments, _info = model.transcribe(clip, hallucination_silence_threshold=2.0, **common)
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         with open(checkpoint_path, "a", encoding="utf-8") as fh:
             for seg in segments:
@@ -241,6 +252,11 @@ def run_asr(
             done.append(sentinel)
 
     return collapse_repeats([Word(w[0], w[1], w[2].strip(), w[3]) for seg in done for w in seg["words"] if w[2].strip()])
+
+
+def checkpoint_is_complete(records: List[dict], total_s: float, tolerance_s: float = 2.0) -> bool:
+    """True when the checkpoint's final sentinel reaches the end of the audio."""
+    return bool(records) and records[-1].get("text") == "" and total_s - records[-1]["end"] < tolerance_s
 
 
 def collapse_repeats(words: List[Word], max_repeats: int = 3, max_ngram: int = 8) -> List[Word]:

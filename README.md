@@ -121,6 +121,23 @@ Guarantees and knobs:
 - ASR progress is checkpointed to `RawAudio/.asr_<stem>.<model>.jsonl`, so a
   multi-hour run on an old CPU resumes where it stopped.
 
+#### Backlog on a free cloud GPU
+
+An old CPU handles the weekly episode fine but would take weeks on the ~500-episode
+backlog. `gpu_backfill.py` runs only the speech-to-text step on a free Kaggle or Colab
+GPU and produces the same checkpoint files; at home the pipeline finds them complete
+and skips ASR (about 20 s of prosody/measurement per episode instead of ~an hour).
+
+1. Open `notebooks/gpu_backfill.ipynb` in Kaggle (GPU + Internet on, *Save & Run All*)
+   or Colab (T4 runtime). It skips episodes already SUCCESS in `manifest.json`.
+2. Download `asr.zip`, then at home:
+   ```bash
+   uv run python gpu_backfill.py import ~/Downloads/asr.zip
+   uv run python pipeline.py
+   ```
+3. Keep `WHISPER_MODEL` the same in both places (default `large-v3-turbo`); checkpoints
+   are keyed by model name.
+
 Measured prosody tags: `[pause: 1.2s]` (word gaps), `**word**` (louder/higher than the
 speaker's local baseline), `[rising pitch]` / `[pitch drop]` (phrase-final pitch movement
 of 3+ / 5+ semitones), `[non-speech: 3m10s]` (music, video, silence). Speaker headings

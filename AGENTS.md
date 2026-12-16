@@ -43,6 +43,7 @@ The pipeline operates as a staged, resilient data processing engine with persist
 ### Key Modules & Responsibilities
 - **`downloader.py`**: RSS feed ingestion via `feedparser`, filename sanitization, direct HTTP audio streaming via `ffmpeg` with `yt-dlp` fallback.
 - **`local_transcriber.py`** (default transcriber): local faster-whisper ASR with checkpointing, and prosody measured from pitch (parselmouth), loudness and word timing. Install with `uv sync --extra local`.
+- **`gpu_backfill.py`** + `notebooks/gpu_backfill.ipynb`: one-time backlog ASR on a free Kaggle/Colab GPU; `import` copies the checkpoints into `RawAudio/` so the home pipeline skips ASR.
 - **`text_llm.py`** / **`quota.py`**: subscription-first text LLM routing and per-model daily request budgets.
 - **`transcriber.py`** (`--transcriber gemini`): Audio chunking (5-minute slices), parallel thread pool execution, persistent chunk disk caching (`.chunk_cache_<stem>/`), timestamp re-anchoring, multi-model fallback cascade on rate limits, remote file cleanup, and YAML frontmatter Markdown generation.
 - **`trimmer.py`**: LLM-driven liturgical boundary detection (worship $\to$ announcements $\to$ giving $\to$ **preaching** $\to$ dismissal) and sample-accurate ffmpeg audio slicing.

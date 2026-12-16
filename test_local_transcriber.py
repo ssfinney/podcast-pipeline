@@ -118,3 +118,23 @@ def test_checkpoint_loader_ignores_truncated_tail(tmp_path):
     with open(ck, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"start": 1, "end": 2, "text": "b", "words": []}) + "\n")
     assert [r["text"] for r in lt._load_checkpoint(ck)] == ["a", "b"]
+
+
+def test_complete_checkpoint_skips_asr_model(tmp_path, monkeypatch):
+    """A checkpoint made on a cloud GPU must be used as-is at home: no model load."""
+    import faster_whisper
+
+    def boom(*a, **k):
+        raise AssertionError("ASR model should not load for a complete checkpoint")
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", boom)
+    ck = tmp_path / "c.jsonl"
+    ck.write_text(
+        json.dumps({"start": 1, "end": 2, "text": " Amen.", "words": [[1.0, 1.5, " Amen.", 0.9]]}) + "\n"
+        + json.dumps({"start": 10.0, "end": 10.0, "text": "", "words": []}) + "\n"
+    )
+    audio = np.zeros(int(10.5 * lt.SAMPLE_RATE), dtype=np.float32)  # within the 2 s tolerance
+    words = lt.run_asr(audio, ck, "m")
+    assert [w.text for w in words] == ["Amen."]
+    assert lt.checkpoint_is_complete(lt._load_checkpoint(ck), 10.5)
+    assert not lt.checkpoint_is_complete(lt._load_checkpoint(ck), 20.0)
