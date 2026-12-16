@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import http.server
 import json
 import logging
@@ -14,7 +13,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from dotenv import load_dotenv
 

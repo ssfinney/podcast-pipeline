@@ -114,9 +114,9 @@ class LocalTranscriptStats:
 def decode_audio(path: Path, sample_rate: int = SAMPLE_RATE):
     """Decode any ffmpeg-readable file to mono float32 at `sample_rate`."""
     import numpy as np
-    import static_ffmpeg
+    from ffmpeg_setup import ensure_ffmpeg
 
-    static_ffmpeg.add_paths()  # bundled binaries; the standalone CLI imports nothing else that does this
+    ensure_ffmpeg()  # the standalone CLI imports nothing else that does this
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found")

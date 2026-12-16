@@ -34,7 +34,6 @@ from local_transcriber import (
     DEFAULT_WHISPER_MODEL,
     SAMPLE_RATE,
     _load_checkpoint,
-    checkpoint_is_complete,
     decode_audio,
     run_asr,
 )

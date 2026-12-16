@@ -111,6 +111,9 @@ uv run pytest -v
 
 # Run single test file
 uv run pytest test_pipeline.py
+
+# Lint (correctness-only ruff gate, same as CI)
+uv run ruff check .
 ```
 
 ### Dashboard & Telemetry
@@ -145,11 +148,12 @@ DEFAULT_MODELS = [  # free-tier Flash models only; no Pro fallback
 - Always delete remote Gemini files via `client.files.delete(name=uploaded_file.name)` in `finally` blocks.
 
 ### 3. Audio Processing & Chunking Patterns
-- Initialize bundled ffmpeg binaries across all media scripts:
+- Initialize ffmpeg across all media scripts through the shared helper (never call `static_ffmpeg.add_paths()` directly):
   ```python
-  import static_ffmpeg
-  static_ffmpeg.add_paths()
+  from ffmpeg_setup import ensure_ffmpeg
+  ensure_ffmpeg()
   ```
+  It uses the bundled static-ffmpeg binaries by default; `FFMPEG_PREFER_SYSTEM=1` uses a system ffmpeg on PATH and skips the download. If the download fails but a system ffmpeg exists, it falls back instead of crashing at import.
 - Use `ffmpeg -ss ... -t ... -c copy` for fast zero-reencode chunk slicing.
 - Re-anchor chunk-relative timestamps `[MM:SS]` to full-recording elapsed time `[HH:MM:SS]` using `adjust_chunk_timestamps(text, start_sec)`.
 - Use atomic temporary files (`*.tmp.mp3`) before replacing destination files (`tmp_path.replace(dest_path)`).

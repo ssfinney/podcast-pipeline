@@ -6,7 +6,6 @@ import argparse
 import os
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -47,7 +46,7 @@ def service_status():
     print("=" * 65)
 
     # Inspect current disk state
-    from dashboard_server import detect_current_active_stage, get_pipeline_status
+    from dashboard_server import get_pipeline_status
 
     status = get_pipeline_status()
     act = status.get("active_job", {})

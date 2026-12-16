@@ -18,7 +18,7 @@ from urllib.parse import urljoin
 
 import feedparser
 import requests
-import static_ffmpeg
+from ffmpeg_setup import ensure_ffmpeg
 
 # Configure logging
 logging.basicConfig(
@@ -29,7 +29,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Initialize static ffmpeg binaries if system ffmpeg is not present
-static_ffmpeg.add_paths()
+ensure_ffmpeg()
 
 DEFAULT_FEED_URL = "https://s3.amazonaws.com/ccstarchives/xml/videopodcast.xml"
 DEFAULT_AUDIO_DIR = Path(__file__).parent / "RawAudio"
@@ -266,7 +266,7 @@ def download_audio(
 
     t0 = time.time()
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=1800)
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=1800)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         if tmp_path.exists():
             tmp_path.unlink()
