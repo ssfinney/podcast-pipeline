@@ -29,9 +29,11 @@ from downloader import (
 )
 from drive_sync import DriveUploader
 from notebooklm_sync import NotebookLMSync
+from quota import BudgetExhausted
 from transcriber import ProsodyTranscriber
 from trimmer import (
     DEFAULT_TRIMMED_DIR,
+    BoundaryDetectionDeferred,
     PreachingTrimmer,
     SermonBoundary,
     get_audio_duration,
@@ -126,6 +128,9 @@ class ProcessingRecord:
     drive_link: Optional[str] = None
     transcription_time_s: Optional[float] = None
     completed_at: Optional[str] = None
+    transcriber: Optional[str] = None  # e.g. "local:large-v3-turbo" or "gemini-3.7-flash"
+    boundary_backend: Optional[str] = None  # claude / codex / gemini
+
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -143,13 +148,22 @@ class PodcastPipeline:
         model_name: Optional[str] = None,
         drive_folder_id: Optional[str] = None,
         notebook_id: Optional[str] = None,
+        transcriber_backend: Optional[str] = None,
     ):
         self.feed_url = feed_url
         self.audio_dir = audio_dir
         self.processed_dir = processed_dir
         self.trimmed_dir = trimmed_dir
         self.drive_uploader = DriveUploader(folder_id=drive_folder_id)
-        self.transcriber = ProsodyTranscriber(preferred_model=model_name)
+        self.transcriber_backend = (transcriber_backend or os.getenv("PODCAST_TRANSCRIBER") or "local").lower()
+        if self.transcriber_backend == "local":
+            from local_transcriber import LocalProsodyTranscriber
+
+            self.transcriber = LocalProsodyTranscriber(model_name=model_name)
+        elif self.transcriber_backend == "gemini":
+            self.transcriber = ProsodyTranscriber(preferred_model=model_name)
+        else:
+            raise ValueError(f"Unknown transcriber backend: {self.transcriber_backend!r} (use 'local' or 'gemini')")
         self.trimmer = PreachingTrimmer()
         self.notebooklm_syncer = NotebookLMSync(notebook_id=notebook_id)
         self.manifest: Dict[str, dict] = self._load_manifest()
@@ -400,6 +414,7 @@ class PodcastPipeline:
         # Step 2: Prosody Transcription via Gemini
         t0 = time.time()
         md_path = md_dest
+        transcribed_now = False
         try:
             if reprocess_transcript or not md_dest.exists() or md_dest.stat().st_size < 200 or force:
                 raw_transcript = self.transcriber.transcribe_audio_file(
@@ -408,6 +423,7 @@ class PodcastPipeline:
                     force=force or reprocess_transcript,
                 )
                 transcription_time = round(time.time() - t0, 1)
+                transcribed_now = True
                 md_path = self.transcriber.create_formatted_markdown(
                     raw_transcript=raw_transcript,
                     episode=episode,
@@ -418,6 +434,9 @@ class PodcastPipeline:
                 logger.info(f"Loaded existing transcript: {md_dest.name}")
                 transcription_time = existing_record.get("transcription_time_s") if existing_record else 0.0
 
+        except BudgetExhausted:
+            # Out of free-tier quota for today: stop the run rather than marking episodes FAILED.
+            raise
         except Exception as e:
             logger.error(f"Failed transcription for '{episode.title}': {e}")
             record = ProcessingRecord(
@@ -453,6 +472,10 @@ class PodcastPipeline:
                 output_dir=self.trimmed_dir,
                 force=force or reprocess_transcript or repair_boundary is not None,
             )
+        except BoundaryDetectionDeferred as e:
+            # No trimmed file is written, so the next run retries this step (transcript is reused).
+            trimming_failed = True
+            logger.warning(f"Deferred sermon boundary detection for '{episode.title}' (no LLM available): {e}")
         except Exception as e:
             trimming_failed = True
             logger.warning(f"Could not trim preaching audio for '{episode.title}': {e}")
@@ -522,6 +545,16 @@ class PodcastPipeline:
             drive_link=drive_link,
             transcription_time_s=transcription_time,
             completed_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            transcriber=(
+                getattr(self.transcriber, "last_model_used", None)
+                if transcribed_now
+                else (existing_record or {}).get("transcriber")
+            ),
+            boundary_backend=(
+                getattr(getattr(self.trimmer, "router", None), "last_backend", None)
+                if boundary and not boundary.is_fallback and repair_boundary is None
+                else (existing_record or {}).get("boundary_backend")
+            ),
         )
         self._write_record(episode.guid, record.to_dict())
         return record
@@ -576,6 +609,9 @@ class PodcastPipeline:
 
                 try:
                     record = self.process_episode(ep, force=force)
+                except BudgetExhausted as budget_err:
+                    logger.warning(f"Stopping run: {budget_err}")
+                    break
                 except Exception as unhandled_err:
                     logger.error(f"Unhandled error processing episode '{ep.title}': {unhandled_err}", exc_info=True)
                     record = ProcessingRecord(
@@ -646,7 +682,14 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Process 1st episode end-to-end as dry run")
     parser.add_argument("--limit", type=int, default=0, help="Number of episodes to process (0 = all)")
     parser.add_argument("--force", action="store_true", help="Force re-processing of already completed items")
-    parser.add_argument("--model", default=None, help="Preferred Gemini model name")
+    parser.add_argument("--model", default=None, help="Whisper model (local) or preferred Gemini model (gemini)")
+    parser.add_argument(
+        "--transcriber",
+        choices=["local", "gemini"],
+        default=None,
+        help="local = faster-whisper + measured prosody, $0 (default; env PODCAST_TRANSCRIBER); "
+        "gemini = AI Studio free tier, daily-budgeted",
+    )
     parser.add_argument("--drive-folder", default=None, help="Google Drive folder ID")
     parser.add_argument("--notebook-id", default=None, help="Target NotebookLM notebook ID")
 
@@ -655,6 +698,7 @@ def main():
     pipeline = PodcastPipeline(
         feed_url=args.feed,
         model_name=args.model,
+        transcriber_backend=args.transcriber,
         drive_folder_id=args.drive_folder,
         notebook_id=args.notebook_id,
     )

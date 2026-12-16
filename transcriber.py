@@ -22,6 +22,7 @@ from google.genai import errors, types
 import static_ffmpeg
 
 from downloader import Episode
+from quota import BudgetExhausted, DailyBudget, gemini_daily_budget
 
 # Initialize ffmpeg paths
 static_ffmpeg.add_paths()
@@ -29,7 +30,8 @@ static_ffmpeg.add_paths()
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-# Model preference order for Google AI Studio API (verified free-tier models first)
+# Model preference order for Google AI Studio API (free-tier Flash models only; no Pro
+# fallback). Every call is also capped by a per-model local daily budget (quota.py).
 DEFAULT_MODELS = [
     "gemini-3.1-flash-lite",
     "gemini-3.7-flash",
@@ -37,7 +39,6 @@ DEFAULT_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-2.5-flash",
-    "gemini-2.5-pro",
 ]
 
 
@@ -155,6 +156,8 @@ class ProsodyTranscriber:
         self.clients = create_genai_clients(preferred_key=api_key)
         self.preferred_model = preferred_model or os.getenv("GEMINI_MODEL", DEFAULT_MODELS[0])
         self.last_model_used: Optional[str] = None
+        self.budget = DailyBudget()
+        self.daily_limit = gemini_daily_budget()
 
     @property
     def client(self) -> genai.Client:
@@ -194,6 +197,7 @@ class ProsodyTranscriber:
                 models_to_try.append(m)
 
         last_error = None
+        budget_blocked: set = set()
 
         # Iterate across available clients (Vertex AI first, then API keys)
         for client_idx, client in enumerate(self.clients):
@@ -210,6 +214,10 @@ class ProsodyTranscriber:
 
                 for model_name in models_to_try:
                     for attempt in range(1, max_model_retries + 1):
+                        if not self.budget.try_consume(f"gemini:{model_name}", self.daily_limit):
+                            logger.warning(f"[{file_path.stem}] Daily budget for '{model_name}' used up; skipping model.")
+                            budget_blocked.add(model_name)
+                            break
                         try:
                             # On Developer API keys, upload remote file
                             if not is_vertex and not uploaded_file:
@@ -310,6 +318,11 @@ class ProsodyTranscriber:
                     except Exception as del_err:
                         logger.warning(f"Failed to delete remote file {uploaded_file.name}: {del_err}")
 
+        if budget_blocked and budget_blocked.issuperset(models_to_try):
+            raise BudgetExhausted(
+                f"Daily Gemini budget used for every model ({self.daily_limit}/model/day); "
+                "resumes after midnight Pacific."
+            )
         raise RuntimeError(f"All clients and models failed for {file_path.name}: {last_error}")
 
     def audit_transcript(
@@ -542,10 +555,27 @@ Existing transcript:
         output_dir: Path,
     ) -> Path:
         """Format transcript with frontmatter and metadata header, then save to Markdown."""
-        output_dir.mkdir(parents=True, exist_ok=True)
-        out_path = output_dir / episode.md_filename
+        return write_transcript_markdown(
+            raw_transcript, episode, audio_path, output_dir,
+            extra_frontmatter={"transcription": f"gemini ({self.last_model_used or self.preferred_model})"},
+        )
 
-        header = f"""---
+
+def write_transcript_markdown(
+    raw_transcript: str,
+    episode: Episode,
+    audio_path: Path,
+    output_dir: Path,
+    extra_frontmatter: Optional[Dict[str, str]] = None,
+) -> Path:
+    """Write a transcript with YAML frontmatter and metadata header; shared by all transcribers."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / episode.md_filename
+    extra = "".join(
+        f'{k}: "{str(v).replace(chr(34), chr(39))}"\n' for k, v in (extra_frontmatter or {}).items()
+    )
+
+    header = f"""---
 title: "{episode.title.replace('"', "'")}"
 date: "{episode.date_iso}"
 author: "{episode.author.replace('"', "'")}"
@@ -553,7 +583,7 @@ duration: "{episode.duration}"
 media_url: "{episode.media_url}"
 audio_file: "{audio_path.name}"
 guid: "{episode.guid}"
----
+{extra}---
 
 # {episode.title}
 
@@ -571,6 +601,6 @@ guid: "{episode.guid}"
 
 {raw_transcript.strip()}
 """
-        out_path.write_text(header, encoding="utf-8")
-        logger.info(f"Saved processed Markdown to: {out_path}")
-        return out_path
+    out_path.write_text(header, encoding="utf-8")
+    logger.info(f"Saved processed Markdown to: {out_path}")
+    return out_path

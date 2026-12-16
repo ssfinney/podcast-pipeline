@@ -13,6 +13,8 @@ import pipeline as pipeline_module
 from downloader import sanitize_filename
 from pipeline import PodcastPipeline
 from transcriber import ProsodyTranscriber, adjust_chunk_timestamps, create_genai_clients, get_gemini_api_keys
+from quota import DailyBudget
+from text_llm import TextLLMRouter
 from trimmer import PreachingTrimmer, format_seconds_to_timestamp, parse_timestamp_to_seconds
 
 from validator import PodcastValidator, detect_repetition_loops
@@ -243,6 +245,8 @@ def test_transcriber_model_retry_on_404_or_transient_error(tmp_path):
     transcriber.clients = [client]
     transcriber.preferred_model = "model-a"
     transcriber.last_model_used = None
+    transcriber.budget = DailyBudget(tmp_path / "usage.json")
+    transcriber.daily_limit = 100
     transcriber._extract_response_text = lambda response: response.text
     audio_path = tmp_path / "chunk.mp3"
     audio_path.write_bytes(b"audio")
@@ -310,30 +314,24 @@ def test_create_genai_clients_raises_when_no_key(monkeypatch, tmp_path):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="No valid GEMINI_API_KEY"):
         create_genai_clients()
+class _FakeBackend:
+    name = "fake"
+
+    def __init__(self, response):
+        self.response = response
+        self.calls = 0
+
+    def generate(self, prompt):
+        self.calls += 1
+        return self.response
+
+
 def test_trimmer_marks_full_service_fallback_and_stops_retrying():
-    class FakeModels:
-        calls = 0
-
-        def generate_content(self, **kwargs):
-            self.calls += 1
-            return SimpleNamespace(
-                text=json.dumps(
-                    {
-                        "preaching_start_sec": 0,
-                        "preaching_end_sec": 3600,
-                        "speaker_name": "Preacher",
-                    }
-                )
-            )
-
-    models = FakeModels()
-    trimmer = PreachingTrimmer.__new__(PreachingTrimmer)
-    trimmer.clients = [SimpleNamespace(models=models), SimpleNamespace(models=models)]
-
-    trimmer.preferred_model = "gemini-3.1-flash-lite"
+    backend = _FakeBackend(json.dumps({"preaching_start_sec": 0, "preaching_end_sec": 3600, "speaker_name": "Preacher"}))
+    trimmer = PreachingTrimmer(router=TextLLMRouter([backend]))
     boundary = trimmer.detect_boundaries_from_transcript("### Speaker [00:00:00]\nText", 3600)
     assert boundary.is_fallback is True
-    assert models.calls == 1
+    assert backend.calls == 1
 
 
 def test_validator_non_ci_missing_audio_is_fail(tmp_path, monkeypatch):
@@ -411,23 +409,14 @@ def test_persisted_boundary_repairs_only_material_mismatches(tmp_path, monkeypat
 def test_boundary_content_error_triggers_fallback():
     """When all models return full-service boundaries, fallback is used."""
 
-    class AlwaysFullServiceModels:
-        def generate_content(self, **kwargs):
-            return SimpleNamespace(
-                text=json.dumps({
-                    "preaching_start_timestamp": "00:00:00",
-                    "preaching_end_timestamp": "01:30:00",
-                    "preaching_start_sec": 0,
-                    "preaching_end_sec": 5400,
-                    "speaker_name": "Preacher",
-                })
-            )
-
-    trimmer = PreachingTrimmer.__new__(PreachingTrimmer)
-    models = AlwaysFullServiceModels()
-    trimmer.clients = [SimpleNamespace(models=models)]
-
-    trimmer.preferred_model = "gemini-3.1-flash-lite"
+    backend = _FakeBackend(json.dumps({
+        "preaching_start_timestamp": "00:00:00",
+        "preaching_end_timestamp": "01:30:00",
+        "preaching_start_sec": 0,
+        "preaching_end_sec": 5400,
+        "speaker_name": "Preacher",
+    }))
+    trimmer = PreachingTrimmer(router=TextLLMRouter([backend]))
     boundary = trimmer.detect_boundaries_from_transcript(
         "### Speaker [00:00:00]\nLong sermon text...",
         total_duration_sec=5400,

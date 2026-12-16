@@ -14,9 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-from transcriber import DEFAULT_MODELS, create_genai_clients
+from text_llm import TextLLMRouter, TextLLMUnavailable
 
 import static_ffmpeg
 
@@ -48,6 +46,10 @@ class SermonBoundary:
 
 class BoundaryContentError(ValueError):
     """The model responded, but its proposed boundaries are unusable."""
+
+
+class BoundaryDetectionDeferred(RuntimeError):
+    """No text LLM is available right now (limits/sign-in); retry on a later run instead of guessing."""
 
 
 
@@ -95,11 +97,11 @@ def get_audio_duration(audio_path: Path) -> float:
 def clean_text_for_boundary_detection(text: str) -> str:
     """
     Strip heavy inline acoustic tags while retaining full text context for accurate boundary detection.
-    Gemini 3.7 / 3.5 / 3.1 Flash natively handles 1M+ token contexts (~4MB text).
+    Long-context models handle a full service transcript (~80k chars) in one call.
     """
     clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
     clean = re.sub(
-        r"\[(pause:[^\]]+|singing|music|rising pitch[^\]]*|pitch drop[^\]]*|whispering|laughing|cheering|applause)\]",
+        r"\[(pause:[^\]]+|singing|music|rising pitch[^\]]*|pitch drop[^\]]*|whispering|laughing|cheering|applause)\]\s?",
         "",
         clean,
         flags=re.IGNORECASE,
@@ -115,9 +117,9 @@ def clean_text_for_boundary_detection(text: str) -> str:
 class PreachingTrimmer:
     """Detects preaching boundaries and extracts sermon-only audio files."""
 
-    def __init__(self, api_key: Optional[str] = None, preferred_model: Optional[str] = None):
-        self.clients = create_genai_clients(preferred_key=api_key)
-        self.preferred_model = preferred_model or os.getenv("GEMINI_MODEL", DEFAULT_MODELS[0])
+    def __init__(self, router: Optional[TextLLMRouter] = None):
+        # Subscription CLIs first (Claude Pro, ChatGPT Plus), then budgeted Gemini free tier.
+        self.router = router or TextLLMRouter()
 
     def detect_boundaries_from_transcript(
         self,
@@ -161,73 +163,23 @@ Return strict JSON:
   "reasoning": "<explanation of the selected start and end points>"
 }}"""
 
-        content_rejected = False
-        models_to_try = []
-        if self.preferred_model:
-            models_to_try.append(self.preferred_model)
-        for m in DEFAULT_MODELS:
-            if m not in models_to_try:
-                models_to_try.append(m)
+        raw_json = ""
+        try:
+            raw_json = self.router.generate(prompt)
+        except TextLLMUnavailable as e:
+            raise BoundaryDetectionDeferred(str(e)) from e
 
-        for client in self.clients:
-            for model_name in models_to_try:
-                try:
-                    resp = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            temperature=0.1,
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                        ),
-                    )
-                    raw_json = resp.text.strip()
-                    # Clean any markdown code fences
-                    raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json, flags=re.DOTALL).strip()
-                    data = json.loads(raw_json)
-
-                    start_ts = data.get("preaching_start_timestamp", "00:00:00")
-                    end_ts = data.get("preaching_end_timestamp", format_seconds_to_timestamp(total_duration_sec))
-
-                    start_sec = float(data.get("preaching_start_sec", parse_timestamp_to_seconds(start_ts)))
-                    end_sec = float(data.get("preaching_end_sec", parse_timestamp_to_seconds(end_ts)))
-
-                    if total_duration_sec > 0:
-                        if end_sec <= start_sec or end_sec > total_duration_sec + 30:
-                            end_sec = total_duration_sec
-                        # Reject a boundary-detection failure that effectively
-                        # returns 00:00:00 -> full duration. Legitimately short
-                        # sermons remain valid and are surfaced by QA instead.
-                        span = end_sec - start_sec
-                        if start_sec < 30 and span > total_duration_sec * 0.95:
-                            raise BoundaryContentError(
-                                f"Implausible full-service span {format_seconds_to_timestamp(start_sec)} -> "
-                                f"{format_seconds_to_timestamp(end_sec)} for a {format_seconds_to_timestamp(total_duration_sec)} service"
-                            )
-
-                    boundary = SermonBoundary(
-                        start_timestamp=format_seconds_to_timestamp(start_sec),
-                        end_timestamp=format_seconds_to_timestamp(end_sec),
-                        start_seconds=start_sec,
-                        end_seconds=end_sec,
-                        speaker_name=data.get("speaker_name", "Preacher"),
-                        first_words=data.get("first_words", ""),
-                        last_words=data.get("last_words", ""),
-                        reasoning=data.get("reasoning", ""),
-                    )
-                    logger.info(
-                        f"Detected sermon boundary: {boundary.start_timestamp} -> {boundary.end_timestamp} "
-                        f"by {boundary.speaker_name}"
-                    )
-                    return boundary
-                except BoundaryContentError as e:
-                    logger.warning(f"Rejected sermon boundaries from {model_name}: {e}")
-                    content_rejected = True
-                    break
-                except Exception as e:
-                    logger.warning(f"Error detecting sermon boundaries with {model_name}: {e}")
-            if content_rejected:
-                break
+        try:
+            boundary = self._parse_boundary_response(raw_json, total_duration_sec)
+            logger.info(
+                f"Detected sermon boundary via {self.router.last_backend}: {boundary.start_timestamp} -> "
+                f"{boundary.end_timestamp} by {boundary.speaker_name}"
+            )
+            return boundary
+        except BoundaryContentError as e:
+            logger.warning(f"Rejected sermon boundaries from {self.router.last_backend}: {e}")
+        except (ValueError, TypeError) as e:
+            logger.warning(f"Unparseable boundary response from {self.router.last_backend}: {e}")
 
         # Fallback based on reasonable church service liturgy
         fallback_start = total_duration_sec * 0.35 if total_duration_sec > 0 else 1800.0
@@ -242,6 +194,46 @@ Return strict JSON:
             last_words="N/A",
             reasoning="Fallback estimate based on audio length.",
             is_fallback=True,
+        )
+
+    @staticmethod
+    def _parse_boundary_response(raw: str, total_duration_sec: float) -> SermonBoundary:
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL).strip()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            start, end = raw.find("{"), raw.rfind("}")
+            if start < 0 or end <= start:
+                raise ValueError(f"No JSON object in response: {raw[:200]}")
+            data = json.loads(raw[start : end + 1])
+
+        start_ts = data.get("preaching_start_timestamp", "00:00:00")
+        end_ts = data.get("preaching_end_timestamp", format_seconds_to_timestamp(total_duration_sec))
+        start_sec = float(data.get("preaching_start_sec", parse_timestamp_to_seconds(start_ts)))
+        end_sec = float(data.get("preaching_end_sec", parse_timestamp_to_seconds(end_ts)))
+
+        if total_duration_sec > 0:
+            if end_sec <= start_sec or end_sec > total_duration_sec + 30:
+                end_sec = total_duration_sec
+            # Reject a boundary-detection failure that effectively returns
+            # 00:00:00 -> full duration. Legitimately short sermons remain
+            # valid and are surfaced by QA instead.
+            span = end_sec - start_sec
+            if start_sec < 30 and span > total_duration_sec * 0.95:
+                raise BoundaryContentError(
+                    f"Implausible full-service span {format_seconds_to_timestamp(start_sec)} -> "
+                    f"{format_seconds_to_timestamp(end_sec)} for a {format_seconds_to_timestamp(total_duration_sec)} service"
+                )
+
+        return SermonBoundary(
+            start_timestamp=format_seconds_to_timestamp(start_sec),
+            end_timestamp=format_seconds_to_timestamp(end_sec),
+            start_seconds=start_sec,
+            end_seconds=end_sec,
+            speaker_name=data.get("speaker_name", "Preacher"),
+            first_words=data.get("first_words", ""),
+            last_words=data.get("last_words", ""),
+            reasoning=data.get("reasoning", ""),
         )
 
     def extract_preaching_audio(

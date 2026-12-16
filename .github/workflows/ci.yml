@@ -33,7 +33,7 @@ jobs:
 
       - name: Install Project Dependencies
         run: |
-          uv sync --all-groups
+          uv sync --all-groups --extra local
 
       - name: Run Test Suite (pytest)
         run: |
