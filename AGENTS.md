@@ -42,7 +42,9 @@ The pipeline operates as a staged, resilient data processing engine with persist
 
 ### Key Modules & Responsibilities
 - **`downloader.py`**: RSS feed ingestion via `feedparser`, filename sanitization, direct HTTP audio streaming via `ffmpeg` with `yt-dlp` fallback.
-- **`transcriber.py`**: Audio chunking (5-minute slices), parallel thread pool execution, persistent chunk disk caching (`.chunk_cache_<stem>/`), timestamp re-anchoring, multi-model fallback cascade on rate limits, remote file cleanup, and YAML frontmatter Markdown generation.
+- **`local_transcriber.py`** (default transcriber): local faster-whisper ASR with checkpointing, and prosody measured from pitch (parselmouth), loudness and word timing. Install with `uv sync --extra local`.
+- **`text_llm.py`** / **`quota.py`**: subscription-first text LLM routing and per-model daily request budgets.
+- **`transcriber.py`** (`--transcriber gemini`): Audio chunking (5-minute slices), parallel thread pool execution, persistent chunk disk caching (`.chunk_cache_<stem>/`), timestamp re-anchoring, multi-model fallback cascade on rate limits, remote file cleanup, and YAML frontmatter Markdown generation.
 - **`trimmer.py`**: LLM-driven liturgical boundary detection (worship $\to$ announcements $\to$ giving $\to$ **preaching** $\to$ dismissal) and sample-accurate ffmpeg audio slicing.
 - **`drive_sync.py`**: Dual-mode Google Drive synchronization supporting local macOS CloudStorage mirror and Drive v3 REST API.
 - **`pipeline.py`**: Master CLI orchestrator, progress ledger management (`manifest.json`), and automatic export of `INDEX.md` and `index.csv`.
@@ -70,8 +72,8 @@ Always use `uv` and `uv run` for executing scripts, tests, and tools within the 
 
 ### Environment Setup
 ```bash
-# Initialize / sync dependencies with uv
-uv sync
+# Initialize / sync dependencies with uv (add --extra local for the local Whisper transcriber)
+uv sync --extra local
 
 # Set OpenSSL path if building native extensions on macOS Intel
 export OPENSSL_DIR=/Users/stephenfinney/.local/Cellar/openssl@3/3.6.3
@@ -128,14 +130,15 @@ uv run python dashboard_server.py
 ### 2. Multi-Model Fallback & API Resilience
 When communicating with Google GenAI models, use a cascading model list to handle transient 503 load spikes and 429 rate limits:
 ```python
-DEFAULT_MODELS = [
-    os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"),
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3.5-flash",
-    "gemini-3.6-flash",
-    "gemini-3.1-pro-preview",
+DEFAULT_MODELS = [  # free-tier Flash models only; no Pro fallback
+    "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.5-flash",
+    "gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash",
 ]
 ```
+- **Cost policy:** never add a code path that can bill per call. Every Gemini request goes through
+  `quota.DailyBudget` (`GEMINI_DAILY_REQUEST_BUDGET` per model per day); text-only LLM calls go through
+  `text_llm.TextLLMRouter` (Claude Pro CLI → Codex/ChatGPT Plus CLI → budgeted Gemini free tier), which strips
+  metered API keys from CLI subprocesses. When everything is exhausted, defer work to the next run.
 - On `404` or zero quota (`limit: 0`): Skip model immediately and advance to next fallback.
 - On `503 UNAVAILABLE` or `429 RESOURCE_EXHAUSTED`: Apply short linear/exponential backoff before cycling models.
 - Always delete remote Gemini files via `client.files.delete(name=uploaded_file.name)` in `finally` blocks.

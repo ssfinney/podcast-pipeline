@@ -80,7 +80,8 @@ def audit_and_reprocess(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Audit eligible completed episodes, then reprocess only high-confidence failures."""
     episodes = fetch_episodes(feed_url)
-    pipeline = PodcastPipeline()
+    # The audit listens to audio with Gemini, so it needs the Gemini transcriber (daily-budgeted).
+    pipeline = PodcastPipeline(transcriber_backend="gemini")
     eligible = _eligible_episodes(episodes, pipeline)
     if limit > 0:
         eligible = eligible[:limit]

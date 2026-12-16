@@ -86,11 +86,45 @@ GEMINI_MODEL=gemini-3.1-flash-lite
 GOOGLE_DRIVE_FOLDER_ID=your_drive_folder_id
 ```
 
-Transcription and sermon trimming use only this repository's `.env`
-`GEMINI_API_KEY` through Google AI Studio. Vertex credentials and additional
-API keys are not used. An explicitly supplied API key takes precedence;
-an empty key in `.env` fails closed. No local inference backend is supported.
-AI Studio free-tier rate limits still apply.
+### 4. Zero-marginal-cost mode (default)
+
+The pipeline is built to run inside flat-rate subscriptions and free tiers, never
+pay-per-call:
+
+| Stage | Runs on | Cost |
+|---|---|---|
+| Speech-to-text + prosody | Local `faster-whisper` on CPU, prosody **measured** from pitch/loudness/timing | $0 |
+| Sermon boundary detection (1 text call/episode) | `claude -p` (Claude Pro) → `codex exec` (ChatGPT Plus) → Gemini free tier | subscription limits |
+| `--transcriber gemini`, `prosody_audit.py` | Google AI Studio free tier, capped by a local daily budget | $0 if billing is off |
+
+```bash
+uv sync --extra local                       # faster-whisper + parselmouth (needs macOS 13+ on Intel)
+uv run python pipeline.py --limit 1         # local transcription is the default
+uv run python local_transcriber.py RawAudio/<file>.mp3 --out /tmp/test.md   # try one file
+```
+
+Guarantees and knobs:
+
+- **Keep billing disabled** on the AI Studio project. That is the hard $0 guarantee;
+  without billing, the API can only refuse, never charge.
+- `GEMINI_DAILY_REQUEST_BUDGET` (default 15) caps Gemini requests **per model per day**
+  (resets midnight Pacific, tracked in `.quota_usage.json`). When spent, the run stops
+  instead of marking episodes failed.
+- `TEXT_LLM_BACKENDS` (default `claude,codex,gemini`) sets the order for text calls.
+  `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` are stripped from the CLI subprocesses so
+  they use your subscription login, not metered API billing. Sign in once with
+  `claude` and `codex login`.
+- If no text backend is available, boundary detection is **deferred** (no trimmed
+  file is written) and retried on the next run, reusing the saved transcript.
+- `WHISPER_MODEL` (default `large-v3-turbo`; `small.en` is ~2x faster, less accurate),
+  `WHISPER_THREADS`, `WHISPER_BEAM_SIZE`, `WHISPER_HOTWORDS`.
+- ASR progress is checkpointed to `RawAudio/.asr_<stem>.<model>.jsonl`, so a
+  multi-hour run on an old CPU resumes where it stopped.
+
+Measured prosody tags: `[pause: 1.2s]` (word gaps), `**word**` (louder/higher than the
+speaker's local baseline), `[rising pitch]` / `[pitch drop]` (phrase-final pitch movement
+of 3+ / 5+ semitones), `[non-speech: 3m10s]` (music, video, silence). Speaker headings
+are `### Speaker [HH:MM:SS]`; there is no diarization.
 
 ---
 
