@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -16,10 +15,10 @@ from typing import Optional
 from dotenv import load_dotenv
 from text_llm import TextLLMRouter, TextLLMUnavailable
 
-import static_ffmpeg
+from ffmpeg_setup import ensure_ffmpeg
 
 # Initialize static ffmpeg
-static_ffmpeg.add_paths()
+ensure_ffmpeg()
 
 load_dotenv()
 logger = logging.getLogger(__name__)

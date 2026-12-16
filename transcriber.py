@@ -18,14 +18,14 @@ from typing import Dict, List, Optional
 from dotenv import dotenv_values, load_dotenv
 
 from google import genai
-from google.genai import errors, types
-import static_ffmpeg
+from google.genai import types
+from ffmpeg_setup import ensure_ffmpeg
 
 from downloader import Episode
 from quota import BudgetExhausted, DailyBudget, gemini_daily_budget
 
 # Initialize ffmpeg paths
-static_ffmpeg.add_paths()
+ensure_ffmpeg()
 
 load_dotenv()
 logger = logging.getLogger(__name__)

@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 
 from notebooklm_sync import (
-    BundlePlanItem,
     ConsolidationJournal,
     NotebookLMSync,
-    TranscriptItem,
     build_bundle_plans,
-    compute_sha256,
-    count_words,
     extract_date_from_transcript,
-    normalize_title,
 )
 
 
@@ -113,7 +107,7 @@ class TestNotebookLMBundling:
         proc_dir = tmp_path / "ProcessedMD"
         proc_dir.mkdir()
         backup_dir = tmp_path / "Backups"
-        f = create_sample_transcript(proc_dir, "2021-01-01 - Ep1.md", "2021-01-01", "Ep1")
+        create_sample_transcript(proc_dir, "2021-01-01 - Ep1.md", "2021-01-01", "Ep1")
 
         syncer = NotebookLMSync(
             notebook_id="test_nb",
@@ -152,7 +146,7 @@ class TestNotebookLMBundling:
         j_path = bundles_dir / "journal.json"
 
         f1 = create_sample_transcript(proc_dir, "2021-01-01 - Ep1.md", "2021-01-01", "Ep1")
-        f2 = create_sample_transcript(proc_dir, "2021-01-02 - Ep2.md", "2021-01-02", "Ep2")
+        create_sample_transcript(proc_dir, "2021-01-02 - Ep2.md", "2021-01-02", "Ep2")
 
         syncer = NotebookLMSync(
             notebook_id="test_nb",
@@ -258,6 +252,10 @@ class TestNotebookLMBundling:
             assert (backup_dir / "2021-01-01 - Ep1.md").exists()
             assert syncer.journal.data["bundles"]["Bundle 2021-01-01 to 2021-01-03"]["status"] == "verified"
             assert syncer.journal.data["replaced_sources"]["2021-01-01 - Ep1"]["deleted"] is True
+
+            # The bundle must be uploaded and confirmed ready before any single is deleted.
+            mock_add.assert_called_once()
+            mock_wait.assert_called_once_with("bundle_src_id", timeout=120)
 
     def test_readiness_failure_halts_deletion(self, tmp_path):
         proc_dir = tmp_path / "ProcessedMD"

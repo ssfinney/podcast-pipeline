@@ -49,6 +49,7 @@ TrimmedAudio/*.tmp*
 .chunk_cache_*
 .asr_*.jsonl
 *.lock
+!uv.lock
 
 # Generated Transcripts & Local Cache
 ProcessedMD/*.md

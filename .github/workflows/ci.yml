@@ -3,41 +3,82 @@ name: CI Pipeline
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - "README.md"
+      - "AGENTS.md"
+      - "MILESTONES.md"
+      - "INDEX.md"
+      - "index.csv"
+      - "LICENSE"
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - "README.md"
+      - "AGENTS.md"
+      - "MILESTONES.md"
+      - "INDEX.md"
+      - "index.csv"
+      - "LICENSE"
   workflow_dispatch:
+
+# A newer push to the same branch/PR supersedes the running build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UV_LOCKED: "1"           # fail if uv.lock is out of date with pyproject.toml
+
 jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Ruff (version pinned by uv.lock)
+        run: |
+          uv sync --only-group dev --no-install-project
+          uv run --no-sync ruff check . --output-format=github
+
   test:
     name: Test & QA Guardrails
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v6
         with:
-          version: "latest"
           enable-cache: true
+          cache-dependency-glob: uv.lock
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install System Dependencies (ffmpeg)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-
+      # uv installs Python 3.12 from .python-version; no setup-python needed.
       - name: Install Project Dependencies
-        run: |
-          uv sync --all-groups --extra local
+        run: uv sync --all-groups --extra local
+
+      # Tests never shell out to ffmpeg; the import-time static-ffmpeg download
+      # (~70 MB) is cached instead of apt-installing a system ffmpeg every run.
+      - name: Cache static-ffmpeg binaries
+        uses: actions/cache@v4
+        with:
+          path: .venv/lib/python3.12/site-packages/static_ffmpeg/bin
+          key: static-ffmpeg-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: static-ffmpeg-${{ runner.os }}-
 
       - name: Run Test Suite (pytest)
-        run: |
-          uv run pytest -v
+        run: uv run --no-sync pytest --durations=10
 
       - name: Validate committed QA report
-        run: uv run python validator.py --check-report qa_report.json
+        run: uv run --no-sync python validator.py --check-report qa_report.json

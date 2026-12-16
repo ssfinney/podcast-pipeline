@@ -21,9 +21,9 @@ import shutil
 import subprocess
 import time
 from datetime import datetime, timezone
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 
@@ -748,10 +748,8 @@ class NotebookLMSync:
         remote_text = self.get_remote_source_fulltext(sid) if sid else None
 
         # Check if remote text differs from local text (preserving variant losslessly)
-        has_variant = False
         variant_file = None
         if remote_text and local_content and compute_sha256(remote_text) != compute_sha256(local_content):
-            has_variant = True
             variant_file = self.backup_dir / f"variant_{sid}_{norm[:30]}.md"
             variant_file.write_text(remote_text, encoding="utf-8")
             logger.info(f"Remote content differs from local for '{title}'. Preserved remote variant to {variant_file}.")

@@ -5,20 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import re
 import shutil
 import subprocess
 import sys
-import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from dotenv import load_dotenv
-import static_ffmpeg
+from ffmpeg_setup import ensure_ffmpeg
 
 load_dotenv()
 logger = logging.getLogger("validator")
@@ -28,7 +26,7 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 
-static_ffmpeg.add_paths()
+ensure_ffmpeg()
 
 DEFAULT_AUDIO_DIR = Path(__file__).parent / "RawAudio"
 DEFAULT_PROCESSED_DIR = Path(__file__).parent / "ProcessedMD"

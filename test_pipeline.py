@@ -1,7 +1,6 @@
 """Unit and integration tests for the podcast pipeline, trimmer, and validator."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
