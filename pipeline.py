@@ -30,7 +30,15 @@ from drive_sync import DriveUploader
 from notebooklm_sync import NotebookLMSync
 from quota import BudgetExhausted
 from transcriber import ProsodyTranscriber
-from sermon_text import BACKUP_DIR_NAME, CropError, crop_file, saved_sermon_span, sermon_frontmatter
+from sermon_text import (
+    BACKUP_DIR_NAME,
+    CropError,
+    canonicalize_speaker,
+    crop_file,
+    preacher_name,
+    saved_sermon_span,
+    sermon_frontmatter,
+)
 from trimmer import (
     DEFAULT_TRIMMED_DIR,
     BoundaryDetectionDeferred,
@@ -52,18 +60,6 @@ logger = logging.getLogger("pipeline")
 
 MANIFEST_PATH = Path(__file__).parent / "manifest.json"
 INDEX_MD_PATH = Path(__file__).parent / "INDEX.md"
-SPEAKER_ALIASES = {
-    "Pastor John": "John C. Wood",
-    "John Wood": "John C. Wood",
-    "Nicholas Gilchrist": "Nick Gilchrist",
-}
-
-
-def canonicalize_speaker(name: Optional[str]) -> str:
-    value = (name or "Unknown").strip()
-    return SPEAKER_ALIASES.get(value, value)
-
-
 def _escape_markdown_text(value: Optional[str]) -> str:
     """Escape table cells and link labels without changing filenames."""
     return (
@@ -432,6 +428,11 @@ class PodcastPipeline:
                 boundary_backend = getattr(getattr(self.trimmer, "router", None), "last_backend", None)
             return found
 
+        def preacher(found: Optional[SermonBoundary]) -> str:
+            return preacher_name(
+                found.speaker_name if found else None, (existing_record or {}).get("speaker_name"), episode.author
+            )
+
         try:
             if reprocess_transcript or not md_dest.exists() or md_dest.stat().st_size < 200 or force:
                 if hasattr(self.transcriber, "transcribe_service"):
@@ -447,7 +448,9 @@ class PodcastPipeline:
                             f"{boundary.start_timestamp} and {boundary.end_timestamp}"
                         )
                     extra = {
-                        "extra_frontmatter": sermon_frontmatter(boundary.start_seconds, boundary.end_seconds)
+                        "extra_frontmatter": sermon_frontmatter(
+                            boundary.start_seconds, boundary.end_seconds, preacher(boundary)
+                        )
                     }
                     del service  # ~300 MB of audio
                 else:
@@ -503,7 +506,7 @@ class PodcastPipeline:
             if not saved_sermon_span(transcript_text):
                 try:
                     crop_file(
-                        md_path, boundary.start_seconds, boundary.end_seconds,
+                        md_path, boundary.start_seconds, boundary.end_seconds, preacher(boundary),
                         backup_dir=self.processed_dir.parent / BACKUP_DIR_NAME,
                     )
                 except CropError as e:
@@ -561,11 +564,7 @@ class PodcastPipeline:
             except Exception as nlm_err:
                 logger.warning(f"NotebookLM auto-import note for '{episode.title}': {nlm_err}")
 
-        speaker_final = canonicalize_speaker(
-            boundary.speaker_name
-            if (boundary and boundary.speaker_name and boundary.speaker_name != "Preacher")
-            else ((existing_record or {}).get("speaker_name") or episode.author or "John C. Wood")
-        )
+        speaker_final = preacher(boundary)
         final_status = "PARTIAL" if trimming_failed or (boundary and boundary.is_fallback) else "SUCCESS"
 
         record = ProcessingRecord(

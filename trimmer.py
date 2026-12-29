@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from text_llm import TextLLMRouter, TextLLMUnavailable
 
 from ffmpeg_setup import ensure_ffmpeg
-from sermon_text import format_seconds_to_timestamp, parse_timestamp_to_seconds, saved_sermon_span
+from sermon_text import format_seconds_to_timestamp, frontmatter_value, parse_timestamp_to_seconds, saved_sermon_span
 
 # Initialize static ffmpeg
 ensure_ffmpeg()
@@ -111,7 +111,7 @@ class PreachingTrimmer:
                 end_timestamp=format_seconds_to_timestamp(saved[1]),
                 start_seconds=saved[0],
                 end_seconds=saved[1],
-                speaker_name="Preacher",
+                speaker_name=frontmatter_value(transcript_text, "preacher") or "Preacher",
                 first_words="",
                 last_words="",
                 reasoning="Saved in the sermon-only transcript.",

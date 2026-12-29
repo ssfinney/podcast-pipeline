@@ -78,8 +78,29 @@ def format_seconds_to_timestamp(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def sermon_frontmatter(start_s: float, end_s: float) -> dict:
+SPEAKER_ALIASES = {
+    "Pastor John": "John C. Wood",
+    "John Wood": "John C. Wood",
+    "Nicholas Gilchrist": "Nick Gilchrist",
+}
+
+
+def canonicalize_speaker(name: Optional[str]) -> str:
+    value = (name or "Unknown").strip()
+    return SPEAKER_ALIASES.get(value, value)
+
+
+def preacher_name(*candidates: Optional[str]) -> str:
+    """First candidate that names someone, skipping placeholders such as "Speaker 1"."""
+    for name in candidates:
+        if name and not re.fullmatch(r"\s*(?:unknown(?: author)?|preacher|pastor|(?:speaker|male|female)\b[\s\d]*)?\s*", name, re.I):
+            return canonicalize_speaker(name)
+    return "Unknown"
+
+
+def sermon_frontmatter(start_s: float, end_s: float, preacher: str) -> dict:
     return {
+        "preacher": preacher.replace('"', "'"),
         "scope": "sermon",
         "service_start": format_seconds_to_timestamp(start_s),
         "service_end": format_seconds_to_timestamp(end_s),
@@ -89,6 +110,12 @@ def sermon_frontmatter(start_s: float, end_s: float) -> dict:
 def _split_frontmatter(markdown: str) -> Tuple[str, str]:
     m = re.match(r"---\n.*?\n---\n", markdown, re.DOTALL)
     return (m.group(0), markdown[m.end():]) if m else ("", markdown)
+
+
+def frontmatter_value(markdown: str, key: str) -> Optional[str]:
+    front, _ = _split_frontmatter(markdown)
+    m = re.search(rf'^{key}:\s*"?(.*?)"?\s*$', front, re.MULTILINE)
+    return m.group(1) if m else None
 
 
 def saved_sermon_span(markdown: str) -> Optional[Tuple[float, float]]:
@@ -147,7 +174,7 @@ def crop_body(body: str, start_s: float, end_s: float) -> str:
     return _TS_RE.sub(rebase, text).strip()
 
 
-def crop_markdown(markdown: str, start_s: float, end_s: float) -> str:
+def crop_markdown(markdown: str, start_s: float, end_s: float, preacher: str) -> str:
     """Return the sermon-only version of a full-service transcript. Raises CropError if unreliable."""
     if saved_sermon_span(markdown):
         return markdown
@@ -161,16 +188,16 @@ def crop_markdown(markdown: str, start_s: float, end_s: float) -> str:
     words = len(re.sub(r"\[[^\]]*\]", " ", text).split())
     if words < MIN_WORDS_PER_MIN * (end_s - start_s) / 60:
         raise CropError(f"only {words} words found for a {(end_s - start_s) / 60:.0f} min sermon")
-    extra = "".join(f'{k}: "{v}"\n' for k, v in sermon_frontmatter(start_s, end_s).items())
+    extra = "".join(f'{k}: "{v}"\n' for k, v in sermon_frontmatter(start_s, end_s, preacher).items())
     return f"{front[: -len('---' + chr(10))]}{extra}---\n{head}{sep}\n\n{text}\n"
 
 
-def crop_file(md_path: Path, start_s: float, end_s: float, backup_dir: Path) -> bool:
+def crop_file(md_path: Path, start_s: float, end_s: float, preacher: str, backup_dir: Path) -> bool:
     """Crop a transcript in place, keeping the full-service original in backup_dir. False if already cropped."""
     markdown = md_path.read_text(encoding="utf-8")
     if saved_sermon_span(markdown):
         return False
-    cropped = crop_markdown(markdown, start_s, end_s)
+    cropped = crop_markdown(markdown, start_s, end_s, preacher)
     backup_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(md_path, backup_dir / md_path.name)
     tmp = md_path.with_suffix(f".{os.getpid()}.tmp.md")
@@ -186,7 +213,7 @@ def crop_file(md_path: Path, start_s: float, end_s: float, backup_dir: Path) -> 
 
 @dataclass
 class ConversionPlan:
-    ready: List[Tuple[Path, float, float]] = field(default_factory=list)
+    ready: List[Tuple[Path, float, float, str]] = field(default_factory=list)
     review: List[Tuple[Path, str]] = field(default_factory=list)
     already: int = 0
 
@@ -219,15 +246,16 @@ def plan_conversion(manifest: dict, processed_dir: Path, only: Optional[str] = N
             continue
         start = parse_timestamp_to_seconds(rec["preaching_start"])
         end = parse_timestamp_to_seconds(rec["preaching_end"])
+        preacher = preacher_name(rec.get("speaker_name"), frontmatter_value(markdown, "author"))
         concern = None if only else boundary_concern(start, end)  # naming a file means it was reviewed
         try:
-            crop_markdown(markdown, start, end)
+            crop_markdown(markdown, start, end, preacher)
         except CropError as e:
             concern = str(e)
         if concern:
             plan.review.append((md_path, concern))
         else:
-            plan.ready.append((md_path, start, end))
+            plan.ready.append((md_path, start, end, preacher))
     return plan
 
 
@@ -280,8 +308,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Only the local mirror overwrites in place; the REST API would create duplicate files.
     uploader = DriveUploader()
     mirror = uploader.local_drive_path if uploader.local_drive_path and uploader.local_drive_path.exists() else None
-    for md_path, start, end in plan.ready:
-        crop_file(md_path, start, end, args.processed_dir.parent / BACKUP_DIR_NAME)
+    for md_path, start, end, preacher in plan.ready:
+        crop_file(md_path, start, end, preacher, args.processed_dir.parent / BACKUP_DIR_NAME)
         if mirror:
             uploader.upload_markdown(md_path)
     print(f"Cropped {len(plan.ready)} transcript(s); originals are in {args.processed_dir.parent / BACKUP_DIR_NAME}")

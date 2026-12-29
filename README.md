@@ -127,7 +127,8 @@ Guarantees and knobs:
 Speech-to-text covers the whole service (that is how the sermon is found), but prosody is
 measured on the sermon only, and the published transcript contains only the sermon. Its
 timestamps restart at 00:00:00 to match the `- Preaching.mp3` cut; `service_start` and
-`service_end` in the frontmatter give its position in the full service.
+`service_end` in the frontmatter give its position in the full service, and `preacher` names
+who preached (the feed's `author` can differ, e.g. for guests and interviews).
 
 Convert transcripts made before this change, using the boundaries in `manifest.json`:
 

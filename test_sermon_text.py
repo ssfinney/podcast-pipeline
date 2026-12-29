@@ -31,24 +31,30 @@ def _service(step=60, end=4800):
 
 
 def test_crop_keeps_only_the_sermon_and_restarts_timestamps():
-    out = st.crop_markdown(_service(), 1800, 4200)
+    out = st.crop_markdown(_service(), 1800, 4200, "Guest G")
     assert "worship" not in out and "dismissal" not in out
     assert out.count("sermon sermon") > 0 and out.count("### Speaker") == 40
     assert "### Speaker [00:00:00]" in out and "### Speaker [00:39:00]" in out
     assert st.saved_sermon_span(out) == (1800, 4200)
     assert 'title: "T"' in out and "## Summary" in out
-    assert st.crop_markdown(out, 1800, 4200) == out  # idempotent
+    assert st.crop_markdown(out, 1800, 4200, "Guest G") == out  # idempotent
+
+
+def test_preacher_name_skips_placeholders():
+    assert st.preacher_name("Speaker 1", "Unknown", "Pastor John") == "John C. Wood"
+    assert st.preacher_name("Blake Joyce (interviewed by Speaker 1)", "A") == "Blake Joyce (interviewed by Speaker 1)"
+    assert st.preacher_name(None, "", "Preacher") == "Unknown"
 
 
 def test_crop_mid_block_keeps_the_overlapping_block():
-    out = st.crop_markdown(_service(), 1830, 4170)
+    out = st.crop_markdown(_service(), 1830, 4170, "Guest G")
     assert out.count("### Speaker") == 40  # nothing from the sermon is lost at either edge
     assert "### Speaker [00:00:00]" in out
 
 
 def test_crop_leaves_bible_verses_alone_but_shifts_inline_times():
     md = _service().replace("sermon", "[3:16] [00:40:00] sermon", 1)
-    out = st.crop_markdown(md, 1800, 4200)
+    out = st.crop_markdown(md, 1800, 4200, "Guest G")
     assert "[3:16]" in out and "[00:10:00]" in out
 
 
@@ -65,14 +71,14 @@ def test_crop_leaves_bible_verses_alone_but_shifts_inline_times():
 )
 def test_crop_refuses_unreliable_transcripts(blocks, match):
     with pytest.raises(st.CropError, match=match):
-        st.crop_markdown(_markdown(blocks), 1800, 4200)
+        st.crop_markdown(_markdown(blocks), 1800, 4200, "Guest G")
 
 
 def test_crop_tolerates_impossible_times_and_chunk_seams():
     blocks = [(t, "sermon " * 100) for t in range(0, 4800, 60)]
     blocks[35] = (17280, "sermon " * 100)       # 04:48:00 inside an 80-minute service
     blocks.insert(30, (1890, "worship " * 100))  # previous chunk ran 90 s past the seam
-    out = st.crop_markdown(_markdown(blocks), 1800, 4200)
+    out = st.crop_markdown(_markdown(blocks), 1800, 4200, "Guest G")
     times = [st.parse_timestamp_to_seconds(x) for x in re.findall(r"### Speaker \[([\d:]+)\]", out)]
     # All 40 sermon blocks survive; the ambiguous seam only adds the two blocks before them.
     assert max(times) < 2400 and len(times) == 42
@@ -129,9 +135,9 @@ class _LLM:
 def test_trimmer_uses_the_saved_span_of_a_sermon_only_transcript():
     llm = _LLM()
     b = PreachingTrimmer(TextLLMRouter([llm])).detect_boundaries_from_transcript(
-        st.crop_markdown(_service(), 1800, 4200), 4800
+        st.crop_markdown(_service(), 1800, 4200, "Guest G"), 4800
     )
-    assert (b.start_seconds, b.end_seconds, llm.prompts) == (1800, 4200, [])
+    assert (b.start_seconds, b.end_seconds, b.speaker_name, llm.prompts) == (1800, 4200, "Guest G", [])
 
 
 def test_trimmer_trusts_the_copied_timestamp_over_model_arithmetic():
@@ -229,6 +235,7 @@ def test_full_text_backend_is_cropped_before_publishing(make_pipeline):
     text = (p.processed_dir / "ep.md").read_text()
     assert (record.status, record.speaker_name, record.boundary_backend) == ("SUCCESS", "Jane Doe", "claude")
     assert "worship" not in text and st.saved_sermon_span(text) == (1800, 4200)
+    assert st.frontmatter_value(text, "preacher") == "Jane Doe"
     assert p.drive_uploader.uploaded == ["ep.md", "ep - Preaching.mp3"]
 
 
@@ -278,5 +285,6 @@ def test_local_backend_measures_prosody_on_the_sermon_only(make_pipeline, monkey
     assert measured == [2400.0]
     assert "[00:30:00 - " in llm.prompts[-1] and "dismissal" in llm.prompts[-1]
     assert "worship" not in text and "dismissal" not in text and "### Speaker [00:00:00]" in text
+    assert st.frontmatter_value(text, "preacher") == "Jane Doe"
     assert st.saved_sermon_span(text) == (1800, 4200)
     assert p.cuts == [(1800, 4200, True)]
