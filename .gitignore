@@ -54,6 +54,7 @@ TrimmedAudio/*.tmp*
 # Generated Transcripts & Local Cache
 ProcessedMD/*.md
 ProcessedMD/*.tmp*
+ProcessedMD_full/
 feed_cache.json
 .tmp_chunks_*
 prosody_audit.json

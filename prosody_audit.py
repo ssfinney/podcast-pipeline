@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 
 from downloader import DEFAULT_FEED_URL, Episode, fetch_episodes
 from pipeline import PodcastPipeline
+from sermon_text import saved_sermon_span
 
 load_dotenv()
 
@@ -55,11 +56,19 @@ def _load_state() -> dict[str, Any]:
     return {"version": 1, "episodes": {}}
 
 
+def _matching_audio(pipeline: PodcastPipeline, episode: Episode, md_path: Path) -> Path:
+    """A sermon-only transcript has to be compared with the sermon cut, not the whole service."""
+    audio_path = pipeline.audio_dir / episode.audio_filename
+    if md_path.exists() and saved_sermon_span(md_path.read_text(encoding="utf-8")):
+        return pipeline.trimmed_dir / f"{audio_path.stem} - Preaching.mp3"
+    return audio_path
+
+
 def _eligible_episodes(episodes: list[Episode], pipeline: PodcastPipeline) -> list[tuple[Episode, Path, Path]]:
     eligible = []
     for episode in episodes:
         md_path = pipeline.processed_dir / episode.md_filename
-        audio_path = pipeline.audio_dir / episode.audio_filename
+        audio_path = _matching_audio(pipeline, episode, md_path)
         record = pipeline.manifest.get(episode.guid, {})
         if (
             record.get("status") in {"SUCCESS", "PARTIAL", "FAILED"}
@@ -176,7 +185,6 @@ def audit_and_reprocess(
     by_guid = {episode.guid: episode for episode, _, _ in eligible}
     for result in selected:
         episode = by_guid[result["guid"]]
-        ep_audio = pipeline.audio_dir / episode.audio_filename
         ep_md = pipeline.processed_dir / episode.md_filename
         logger.info("Reprocessing transcript with Gemini: %s", episode.title)
         result["reprocess_attempts"] = int(result.get("reprocess_attempts", 0)) + 1
@@ -185,6 +193,7 @@ def audit_and_reprocess(
             result["reprocess_status"] = record.status
             result["reprocessed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             result["reprocess_model_last_chunk"] = pipeline.transcriber.last_model_used
+            ep_audio = _matching_audio(pipeline, episode, ep_md)  # the rewrite may have become sermon-only
             if record.status in {"SUCCESS", "PARTIAL"} and ep_audio.exists() and ep_md.exists():
                 result["fingerprint"] = _fingerprint(ep_audio, ep_md)
                 result["audit_status"] = "REPROCESSED"
