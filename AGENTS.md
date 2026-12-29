@@ -47,6 +47,7 @@ The pipeline operates as a staged, resilient data processing engine with persist
 - **`text_llm.py`** / **`quota.py`**: subscription-first text LLM routing and per-model daily request budgets.
 - **`transcriber.py`** (`--transcriber gemini`): Audio chunking (5-minute slices), parallel thread pool execution, persistent chunk disk caching (`.chunk_cache_<stem>/`), timestamp re-anchoring, multi-model fallback cascade on rate limits, remote file cleanup, and YAML frontmatter Markdown generation.
 - **`trimmer.py`**: LLM-driven liturgical boundary detection (worship $\to$ announcements $\to$ giving $\to$ **preaching** $\to$ dismissal) and sample-accurate ffmpeg audio slicing.
+- **`sermon_text.py`**: sermon-only transcripts (`scope: "sermon"` frontmatter, timestamps restart at zero): cropping full-service Markdown, and the CLI that converts older transcripts. Never run boundary detection on, or compare full-service audio with, a sermon-only transcript.
 - **`drive_sync.py`**: Dual-mode Google Drive synchronization supporting local macOS CloudStorage mirror and Drive v3 REST API.
 - **`pipeline.py`**: Master CLI orchestrator, progress ledger management (`manifest.json`), and automatic export of `INDEX.md` and `index.csv`.
 - **`validator.py`**: CI / QA guardrails engine auditing audio integrity, boundary sanity, prosody density, and hallucination loops.
@@ -59,7 +60,8 @@ The pipeline operates as a staged, resilient data processing engine with persist
 ```
 .
 ├── RawAudio/         # Downloaded full-service 64kbps MP3s & temporary chunk caches
-├── ProcessedMD/      # Finalized prosody-annotated Markdown transcripts with YAML frontmatter
+├── ProcessedMD/      # Finalized sermon-only, prosody-annotated Markdown transcripts with YAML frontmatter
+├── ProcessedMD_full/ # Full-service originals of transcripts that were cropped
 ├── TrimmedAudio/     # Preaching-only isolated MP3 sermon cuts
 ├── .venv/            # Local virtual environment managed by uv (Python 3.12)
 └── tests/            # Test suite (or test_pipeline.py in root)

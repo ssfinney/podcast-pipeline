@@ -30,6 +30,15 @@ from drive_sync import DriveUploader
 from notebooklm_sync import NotebookLMSync
 from quota import BudgetExhausted
 from transcriber import ProsodyTranscriber
+from sermon_text import (
+    BACKUP_DIR_NAME,
+    CropError,
+    canonicalize_speaker,
+    crop_file,
+    preacher_name,
+    saved_sermon_span,
+    sermon_frontmatter,
+)
 from trimmer import (
     DEFAULT_TRIMMED_DIR,
     BoundaryDetectionDeferred,
@@ -51,18 +60,6 @@ logger = logging.getLogger("pipeline")
 
 MANIFEST_PATH = Path(__file__).parent / "manifest.json"
 INDEX_MD_PATH = Path(__file__).parent / "INDEX.md"
-SPEAKER_ALIASES = {
-    "Pastor John": "John C. Wood",
-    "John Wood": "John C. Wood",
-    "Nicholas Gilchrist": "Nick Gilchrist",
-}
-
-
-def canonicalize_speaker(name: Optional[str]) -> str:
-    value = (name or "Unknown").strip()
-    return SPEAKER_ALIASES.get(value, value)
-
-
 def _escape_markdown_text(value: Optional[str]) -> str:
     """Escape table cells and link labels without changing filenames."""
     return (
@@ -103,6 +100,9 @@ def _persisted_boundary(record: Optional[dict], trimmed_path: Path) -> Optional[
         is_fallback=record.get("status") == "PARTIAL",
     )
 
+# Fewer words than this between the detected boundaries means the boundaries are wrong.
+MIN_SERMON_WORDS = 100
+
 INDEX_CSV_PATH = Path(__file__).parent / "index.csv"
 
 
@@ -117,7 +117,7 @@ class ProcessingRecord:
     audio_file: str
     audio_size_mb: float
     md_file: str
-    status: str  # "SUCCESS", "FAILED", "PARTIAL", "SKIPPED"
+    status: str  # "SUCCESS", "FAILED", "PARTIAL", "SKIPPED", "DEFERRED" (no sermon boundary yet; retried next run)
     trimmed_audio_file: Optional[str] = None
     preaching_start: Optional[str] = None
     preaching_end: Optional[str] = None
@@ -410,17 +410,56 @@ class PodcastPipeline:
             self._write_record(episode.guid, record.to_dict())
             return record
 
-        # Step 2: Prosody Transcription via Gemini
+        # Step 2: Transcription (sermon-only prosody for the local backend)
         t0 = time.time()
         md_path = md_dest
         transcribed_now = False
+        boundary: Optional[SermonBoundary] = repair_boundary
+        boundary_backend = (existing_record or {}).get("boundary_backend")
+        error_note: Optional[str] = None
+
+        def find_boundary(text: str, duration_s: float) -> SermonBoundary:
+            """Detect the sermon, or raise BoundaryDetectionDeferred rather than guess."""
+            nonlocal boundary_backend
+            found = self.trimmer.detect_boundaries_from_transcript(text, duration_s)
+            if found.is_fallback:
+                raise BoundaryDetectionDeferred("the model's answer had no usable sermon boundaries")
+            if not saved_sermon_span(text):
+                boundary_backend = getattr(getattr(self.trimmer, "router", None), "last_backend", None)
+            return found
+
+        def preacher(found: Optional[SermonBoundary]) -> str:
+            return preacher_name(
+                found.speaker_name if found else None, (existing_record or {}).get("speaker_name"), episode.author
+            )
+
         try:
             if reprocess_transcript or not md_dest.exists() or md_dest.stat().st_size < 200 or force:
-                raw_transcript = self.transcriber.transcribe_audio_file(
-                    audio_path=audio_path,
-                    episode=episode,
-                    force=force or reprocess_transcript,
-                )
+                if hasattr(self.transcriber, "transcribe_service"):
+                    # Local: find the sermon in the plain text first, then measure prosody on the sermon only.
+                    service = self.transcriber.transcribe_service(audio_path, force=force or reprocess_transcript)
+                    boundary = find_boundary(service.plain_text(), service.duration_s)
+                    raw_transcript = self.transcriber.annotate(
+                        service, boundary.start_seconds, boundary.end_seconds, label=audio_path.stem
+                    )
+                    if self.transcriber.last_stats.words < MIN_SERMON_WORDS:
+                        raise BoundaryDetectionDeferred(
+                            f"only {self.transcriber.last_stats.words} words between "
+                            f"{boundary.start_timestamp} and {boundary.end_timestamp}"
+                        )
+                    extra = {
+                        "extra_frontmatter": sermon_frontmatter(
+                            boundary.start_seconds, boundary.end_seconds, preacher(boundary)
+                        )
+                    }
+                    del service  # ~300 MB of audio
+                else:
+                    extra = {}
+                    raw_transcript = self.transcriber.transcribe_audio_file(
+                        audio_path=audio_path,
+                        episode=episode,
+                        force=force or reprocess_transcript,
+                    )
                 transcription_time = round(time.time() - t0, 1)
                 transcribed_now = True
                 md_path = self.transcriber.create_formatted_markdown(
@@ -428,6 +467,7 @@ class PodcastPipeline:
                     episode=episode,
                     audio_path=audio_path,
                     output_dir=self.processed_dir,
+                    **extra,
                 )
             else:
                 logger.info(f"Loaded existing transcript: {md_dest.name}")
@@ -436,6 +476,8 @@ class PodcastPipeline:
         except BudgetExhausted:
             # Out of free-tier quota for today: stop the run rather than marking episodes FAILED.
             raise
+        except BoundaryDetectionDeferred as e:
+            return self._defer(episode, audio_path, audio_size_mb, e)
         except Exception as e:
             logger.error(f"Failed transcription for '{episode.title}': {e}")
             record = ProcessingRecord(
@@ -454,27 +496,31 @@ class PodcastPipeline:
             self._write_record(episode.guid, record.to_dict())
             return record
 
-        # Step 3: Sermon Boundary Detection & Preaching Audio Extraction
-        boundary: Optional[SermonBoundary] = None
+        # Step 3: Sermon boundary (if not known yet), sermon-only transcript & preaching audio
         trimmed_path: Optional[Path] = None
         trimming_failed = False
         try:
             transcript_text = md_path.read_text(encoding="utf-8")
-            if repair_boundary is not None:
-                boundary = repair_boundary
-            else:
-                total_dur = get_audio_duration(audio_path)
-                boundary = self.trimmer.detect_boundaries_from_transcript(transcript_text, total_dur)
+            if boundary is None:
+                boundary = find_boundary(transcript_text, get_audio_duration(audio_path))
+            if not saved_sermon_span(transcript_text):
+                try:
+                    crop_file(
+                        md_path, boundary.start_seconds, boundary.end_seconds, preacher(boundary),
+                        backup_dir=self.processed_dir.parent / BACKUP_DIR_NAME,
+                    )
+                except CropError as e:
+                    error_note = f"Transcript still covers the full service: {e}"
+                    logger.warning(f"[{episode.title}] {error_note}")
             trimmed_path = self.trimmer.extract_preaching_audio(
                 raw_audio_path=audio_path,
                 boundary=boundary,
                 output_dir=self.trimmed_dir,
-                force=force or reprocess_transcript or repair_boundary is not None,
+                force=force or reprocess_transcript or transcribed_now or repair_boundary is not None,
             )
         except BoundaryDetectionDeferred as e:
-            # No trimmed file is written, so the next run retries this step (transcript is reused).
-            trimming_failed = True
-            logger.warning(f"Deferred sermon boundary detection for '{episode.title}' (no LLM available): {e}")
+            # Nothing is published; the next run retries from the saved transcript.
+            return self._defer(episode, audio_path, audio_size_mb, e, md_file=md_path.name)
         except Exception as e:
             trimming_failed = True
             logger.warning(f"Could not trim preaching audio for '{episode.title}': {e}")
@@ -518,11 +564,7 @@ class PodcastPipeline:
             except Exception as nlm_err:
                 logger.warning(f"NotebookLM auto-import note for '{episode.title}': {nlm_err}")
 
-        speaker_final = canonicalize_speaker(
-            boundary.speaker_name
-            if (boundary and boundary.speaker_name and boundary.speaker_name != "Preacher")
-            else (episode.author or "John C. Wood")
-        )
+        speaker_final = preacher(boundary)
         final_status = "PARTIAL" if trimming_failed or (boundary and boundary.is_fallback) else "SUCCESS"
 
         record = ProcessingRecord(
@@ -549,11 +591,29 @@ class PodcastPipeline:
                 if transcribed_now
                 else (existing_record or {}).get("transcriber")
             ),
-            boundary_backend=(
-                getattr(getattr(self.trimmer, "router", None), "last_backend", None)
-                if boundary and not boundary.is_fallback and repair_boundary is None
-                else (existing_record or {}).get("boundary_backend")
-            ),
+            boundary_backend=boundary_backend,
+            error=error_note,
+        )
+        self._write_record(episode.guid, record.to_dict())
+        return record
+
+    def _defer(
+        self, episode: Episode, audio_path: Path, audio_size_mb: float, reason: Exception, md_file: str = ""
+    ) -> ProcessingRecord:
+        """Record that the sermon wasn't located. Speech-to-text is saved, so the next run only retries that."""
+        logger.warning(f"Deferred '{episode.title}' until the sermon can be located: {reason}")
+        record = ProcessingRecord(
+            index=episode.index,
+            guid=episode.guid,
+            title=episode.title,
+            date_iso=episode.date_iso,
+            pub_date=episode.pub_date,
+            duration=episode.duration,
+            audio_file=audio_path.name,
+            audio_size_mb=round(audio_size_mb, 2),
+            md_file=md_file,
+            status="DEFERRED",
+            error=f"Sermon boundary: {reason}",
         )
         self._write_record(episode.guid, record.to_dict())
         return record
@@ -655,6 +715,7 @@ class PodcastPipeline:
 
         success_count = 0
         failed_count = 0
+        deferred_count = 0
 
         for r in records:
             short_title = (r.title[:32] + "...") if len(r.title) > 35 else r.title
@@ -663,6 +724,8 @@ class PodcastPipeline:
 
             if r.status in ["SUCCESS", "PARTIAL"]:
                 success_count += 1
+            elif r.status == "DEFERRED":
+                deferred_count += 1
             else:
                 failed_count += 1
 
@@ -670,7 +733,7 @@ class PodcastPipeline:
             print(row)
 
         print("-" * 125)
-        print(f"Total: {len(records)} | Success: {success_count} | Failed: {failed_count}")
+        print(f"Total: {len(records)} | Success: {success_count} | Deferred: {deferred_count} | Failed: {failed_count}")
         print("=" * 125 + "\n")
 
 

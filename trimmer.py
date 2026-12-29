@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from text_llm import TextLLMRouter, TextLLMUnavailable
 
 from ffmpeg_setup import ensure_ffmpeg
+from sermon_text import format_seconds_to_timestamp, frontmatter_value, parse_timestamp_to_seconds, saved_sermon_span
 
 # Initialize static ffmpeg
 ensure_ffmpeg()
@@ -50,32 +51,6 @@ class BoundaryContentError(ValueError):
 class BoundaryDetectionDeferred(RuntimeError):
     """No text LLM is available right now (limits/sign-in); retry on a later run instead of guessing."""
 
-
-
-def parse_timestamp_to_seconds(ts: str) -> float:
-    """Parse 'HH:MM:SS' or 'MM:SS' into float seconds."""
-    if not ts:
-        return 0.0
-    ts = re.sub(r"[^\d:]", "", ts.strip())
-    parts = ts.split(":")
-    try:
-        if len(parts) == 3:
-            return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-        elif len(parts) == 2:
-            return float(parts[0]) * 60 + float(parts[1])
-        elif len(parts) == 1:
-            return float(parts[0])
-    except (ValueError, TypeError):
-        pass
-    return 0.0
-
-
-def format_seconds_to_timestamp(seconds: float) -> str:
-    """Format seconds into HH:MM:SS."""
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def get_audio_duration(audio_path: Path) -> float:
@@ -126,8 +101,21 @@ class PreachingTrimmer:
         total_duration_sec: float = 0.0,
     ) -> SermonBoundary:
         """
-        Analyze transcript with Gemini to identify the start and end of the preaching message.
+        Identify the start and end of the preaching message within the full service.
+        A sermon-only transcript already records them, and its own timestamps no longer refer to the service.
         """
+        saved = saved_sermon_span(transcript_text)
+        if saved:
+            return SermonBoundary(
+                start_timestamp=format_seconds_to_timestamp(saved[0]),
+                end_timestamp=format_seconds_to_timestamp(saved[1]),
+                start_seconds=saved[0],
+                end_seconds=saved[1],
+                speaker_name=frontmatter_value(transcript_text, "preacher") or "Preacher",
+                first_words="",
+                last_words="",
+                reasoning="Saved in the sermon-only transcript.",
+            )
         optimized_transcript = clean_text_for_boundary_detection(transcript_text)
 
         prompt = f"""You are an expert audio editor analyzing a Christian church service / podcast transcript.
@@ -210,6 +198,11 @@ Return strict JSON:
         end_ts = data.get("preaching_end_timestamp", format_seconds_to_timestamp(total_duration_sec))
         start_sec = float(data.get("preaching_start_sec", parse_timestamp_to_seconds(start_ts)))
         end_sec = float(data.get("preaching_end_sec", parse_timestamp_to_seconds(end_ts)))
+        # Timestamps are copied from the transcript; the seconds are the model's own arithmetic.
+        if data.get("preaching_start_timestamp") and abs(start_sec - parse_timestamp_to_seconds(start_ts)) > 2:
+            start_sec = parse_timestamp_to_seconds(start_ts)
+        if data.get("preaching_end_timestamp") and abs(end_sec - parse_timestamp_to_seconds(end_ts)) > 2:
+            end_sec = parse_timestamp_to_seconds(end_ts)
 
         if total_duration_sec > 0:
             if end_sec <= start_sec or end_sec > total_duration_sec + 30:

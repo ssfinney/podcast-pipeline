@@ -114,12 +114,33 @@ Guarantees and knobs:
   `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` are stripped from the CLI subprocesses so
   they use your subscription login, not metered API billing. Sign in once with
   `claude` and `codex login`.
-- If no text backend is available, boundary detection is **deferred** (no trimmed
-  file is written) and retried on the next run, reusing the saved transcript.
+- If the sermon can't be located (no text backend available, or an unusable answer), the
+  episode is marked `DEFERRED`: nothing is published, and the next run retries using the
+  saved speech-to-text.
 - `WHISPER_MODEL` (default `large-v3-turbo`; `small.en` is ~2x faster, less accurate),
   `WHISPER_THREADS`, `WHISPER_BEAM_SIZE`, `WHISPER_HOTWORDS`.
 - ASR progress is checkpointed to `RawAudio/.asr_<stem>.<model>.jsonl`, so a
   multi-hour run on an old CPU resumes where it stopped.
+
+#### Sermon-only transcripts
+
+Speech-to-text covers the whole service (that is how the sermon is found), but prosody is
+measured on the sermon only, and the published transcript contains only the sermon. Its
+timestamps restart at 00:00:00 to match the `- Preaching.mp3` cut; `service_start` and
+`service_end` in the frontmatter give its position in the full service, and `preacher` names
+who preached (the feed's `author` can differ, e.g. for guests and interviews).
+
+Convert transcripts made before this change, using the boundaries in `manifest.json`:
+
+```bash
+uv run python sermon_text.py                       # dry run: what is ready, what needs review
+uv run python sermon_text.py --apply               # crop the ready ones and update the Drive folder
+uv run python sermon_text.py --apply --file "X.md" # crop one held back for an unusual start or length
+uv run python sermon_text.py --apply --notebooklm  # also replace changed NotebookLM sources
+```
+
+Originals are kept in `ProcessedMD_full/`. Older Gemini transcripts sometimes have scrambled
+timestamps; those are listed for review and left unchanged rather than cropped wrongly.
 
 #### Backlog on a free cloud GPU
 

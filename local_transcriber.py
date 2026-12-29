@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -291,6 +292,34 @@ def _fmt_dur(sec: float) -> str:
     return f"{sec // 60}m{sec % 60:02d}s"
 
 
+def render_plain(words: Sequence[Word], line_s: float = 12.0, gap_s: float = 2.0, nonspeech_s: float = 15.0) -> str:
+    """Unannotated text with a start-end time on each short line, for finding the sermon boundaries."""
+    lines: List[str] = []
+    cur: List[Word] = []
+
+    def flush():
+        if cur:
+            text = re.sub(r" (?=['\u2019])", "", " ".join(w.text for w in cur))
+            lines.append(f"[{_fmt_ts(cur[0].start)} - {_fmt_ts(math.ceil(cur[-1].end))}] {text}")
+            cur.clear()
+
+    prev_end = 0.0
+    for w in words:
+        gap = w.start - prev_end
+        if cur and (
+            gap >= gap_s
+            or (w.start - cur[0].start >= line_s and _ends_sentence(cur[-1].text))
+            or w.start - cur[0].start >= 3 * line_s
+        ):
+            flush()
+        if gap >= nonspeech_s:
+            lines.append(f"[non-speech: {_fmt_dur(gap)}]")
+        cur.append(w)
+        prev_end = w.end
+    flush()
+    return "\n".join(lines)
+
+
 def _nanmedian(x):
     import numpy as np
 
@@ -449,6 +478,18 @@ def annotate_words(
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class ServiceASR:
+    """Full-service speech-to-text, before any prosody measurement."""
+
+    audio: "object"  # numpy array
+    words: List[Word]
+    duration_s: float
+
+    def plain_text(self) -> str:
+        return render_plain(self.words)
+
+
 class LocalProsodyTranscriber:
     """Same interface the pipeline uses on ProsodyTranscriber, but runs entirely on this machine."""
 
@@ -479,7 +520,8 @@ class LocalProsodyTranscriber:
         safe_model = re.sub(r"[^\w.-]", "_", self.model_name)
         return audio_path.parent / f".asr_{audio_path.stem}.{safe_model}.jsonl"
 
-    def transcribe_audio_file(self, audio_path: Path, episode=None, force: bool = False, **_ignored) -> str:
+    def transcribe_service(self, audio_path: Path, force: bool = False) -> ServiceASR:
+        """Speech-to-text only (resumes from, or fully reuses, the checkpoint)."""
         if not audio_path.exists() or audio_path.stat().st_size == 0:
             raise FileNotFoundError(f"Audio file not found or empty: {audio_path}")
         ckpt = self.checkpoint_path(audio_path)
@@ -491,7 +533,23 @@ class LocalProsodyTranscriber:
         logger.info("Local ASR (%s, beam %d) on %s of audio ...", self.model_name, self.beam_size, _fmt_ts(len(audio) / SAMPLE_RATE))
         words = run_asr(audio, ckpt, self.model_name, self.cpu_threads, self.beam_size, self.hotwords)
 
-        logger.info("Measuring pitch and loudness ...")
+        self.last_model_used = f"local:{self.model_name}"
+        return ServiceASR(audio=audio, words=words, duration_s=len(audio) / SAMPLE_RATE)
+
+    def transcribe_audio_file(self, audio_path: Path, episode=None, force: bool = False, **_ignored) -> str:
+        """Annotated transcript of the whole file."""
+        service = self.transcribe_service(audio_path, force=force)
+        return self.annotate(service, 0.0, service.duration_s, label=audio_path.stem)
+
+    def annotate(self, service: ServiceASR, start_s: float, end_s: float, label: str = "") -> str:
+        """Measure prosody for [start_s, end_s] only; timestamps in the result restart at zero."""
+        audio = service.audio[int(start_s * SAMPLE_RATE): int(end_s * SAMPLE_RATE)]
+        words = [
+            Word(max(0.0, w.start - start_s), w.end - start_s, w.text, w.probability)
+            for w in service.words
+            if start_s <= (w.start + w.end) / 2 <= end_s
+        ]
+        logger.info("Measuring pitch and loudness of %s ...", _fmt_dur(len(audio) / SAMPLE_RATE))
         intensity = measure_intensity(audio)
         pitch = measure_pitch(audio)
         text, stats = annotate_words(words, intensity, pitch, self.prosody)
@@ -499,14 +557,15 @@ class LocalProsodyTranscriber:
         if stats.words and not (60 <= stats.words_per_speech_minute <= 260):
             stats.warnings.append(f"Unusual speech rate {stats.words_per_speech_minute} wpm")
         for warn in stats.warnings:
-            logger.warning("[%s] %s", audio_path.stem, warn)
+            logger.warning("[%s] %s", label, warn)
         logger.info("Local transcript stats: %s", json.dumps(stats.to_dict()))
 
-        self.last_model_used = f"local:{self.model_name}"
         self.last_stats = stats
         return text
 
-    def create_formatted_markdown(self, raw_transcript: str, episode, audio_path: Path, output_dir: Path) -> Path:
+    def create_formatted_markdown(
+        self, raw_transcript: str, episode, audio_path: Path, output_dir: Path, extra_frontmatter: Optional[dict] = None
+    ) -> Path:
         from transcriber import write_transcript_markdown
 
         return write_transcript_markdown(
@@ -514,6 +573,7 @@ class LocalProsodyTranscriber:
             extra_frontmatter={
                 "transcription": f"local faster-whisper ({self.model_name})",
                 "prosody": "measured (pitch/loudness/timing); speaker unlabeled",
+                **(extra_frontmatter or {}),
             },
         )
 
