@@ -265,12 +265,29 @@ def download_audio(
     ]
 
     t0 = time.time()
-    try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=1800)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        logger.error(f"ffmpeg extraction failed or timed out: {e}")
+    ffmpeg_err: Optional[Exception] = None
+    ffmpeg_stderr = ""
+    for attempt in range(1, 3):
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=1800)
+            ffmpeg_err = None
+            break
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            ffmpeg_err = e
+            ffmpeg_stderr = (getattr(e, "stderr", None) or "").strip()
+            if tmp_path.exists():
+                tmp_path.unlink()
+            err_tail = ffmpeg_stderr[-500:] if ffmpeg_stderr else str(e)
+            # Don't waste time retrying permanent HTTP 403/404 responses
+            permanent = any(tok in ffmpeg_stderr for tok in ("403 Forbidden", "404 Not Found", "Server returned 403", "Server returned 404"))
+            if attempt == 1 and not permanent:
+                logger.warning(f"ffmpeg attempt 1 failed ({err_tail}); retrying in 5s...")
+                time.sleep(5)
+                continue
+            logger.error(f"ffmpeg extraction failed or timed out: {e}" + (f" | stderr: {err_tail}" if ffmpeg_stderr else ""))
+            break
+
+    if ffmpeg_err is not None:
         logger.info("Attempting fallback with yt-dlp...")
         yt_cmd = [
             "yt-dlp",
@@ -289,7 +306,8 @@ def download_audio(
         except (OSError, subprocess.SubprocessError) as yt_err:
             for stray in audio_dir.glob(f"{tmp_path.stem}.*"):
                 stray.unlink(missing_ok=True)
-            raise RuntimeError(f"ffmpeg failed ({e}); yt-dlp fallback failed ({yt_err})") from yt_err
+            err_detail = f"{ffmpeg_err} ({ffmpeg_stderr[-300:]})" if ffmpeg_stderr else str(ffmpeg_err)
+            raise RuntimeError(f"ffmpeg failed ({err_detail}); yt-dlp fallback failed ({yt_err})") from yt_err
     if not tmp_path.exists() or tmp_path.stat().st_size < 1024:
         if tmp_path.exists():
             tmp_path.unlink()
